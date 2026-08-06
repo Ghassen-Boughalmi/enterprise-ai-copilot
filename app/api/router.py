@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from app.services.rag import ingest_document, search_knowledge_base, generate_rag_response
-from app.agents.orchestrator import agent_app
+from app.agents import orchestrator
 
 router = APIRouter(prefix="/rag", tags=["RAG"])
 
@@ -36,14 +36,16 @@ class GenerateResponse(BaseModel):
     query: str
     answer: str
 
+
 class ChatRequest(BaseModel):
     message: str
+    thread_id: str = Field(default="default", description="Conversation thread identifier for memory")
 
 
 class ChatResponse(BaseModel):
     query: str
     response: str
-
+    thread_id: str
 
 
 @router.post("/ingest", response_model=IngestResponse)
@@ -65,6 +67,7 @@ async def search_rag(payload: SearchRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Search failed: {e}")
 
+
 @router.post("/generate", response_model=GenerateResponse)
 async def generate_rag(payload: SearchRequest):
     try:
@@ -73,10 +76,14 @@ async def generate_rag(payload: SearchRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat_with_copilot(payload: ChatRequest):
+    if orchestrator.agent_app is None:
+        raise HTTPException(status_code=503, detail="Agent not yet initialized. Try again shortly.")
     try:
-        result = await agent_app.ainvoke({"question": payload.message})
-        return ChatResponse(query=payload.message, response=result["response"])
+        config = {"configurable": {"thread_id": payload.thread_id}}
+        result = await orchestrator.agent_app.ainvoke({"question": payload.message}, config=config)
+        return ChatResponse(query=payload.message, response=result["response"], thread_id=payload.thread_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

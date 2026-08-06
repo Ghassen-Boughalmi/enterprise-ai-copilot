@@ -18,9 +18,16 @@ class Settings(BaseSettings):
 
     GROQ_API_KEY: str
 
+    ANALYTICS_DB_USER: str = "readonly_ai"
+    ANALYTICS_DB_PASSWORD: str
+
     @property
     def ASYNC_DATABASE_URI(self) -> str:
         return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+
+    @property
+    def ANALYTICS_DATABASE_URI(self) -> str:
+        return f"postgresql://{self.ANALYTICS_DB_USER}:{self.ANALYTICS_DB_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

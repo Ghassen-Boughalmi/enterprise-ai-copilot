@@ -51,6 +51,7 @@ _FORBIDDEN_KEYWORDS = re.compile(
     re.IGNORECASE
 )
 
+_LIMIT_PATTERN = re.compile(r"\bLIMIT\s+\d+\b", re.IGNORECASE)
 
 def is_safe_select(sql: str) -> bool:
     """Validates that the SQL is a single, read-only SELECT statement."""
@@ -85,7 +86,7 @@ async def generate_sql(question: str) -> str:
 
 async def execute_query(sql: str, timeout: float = 5.0):
     """Executes a validated read-only SQL query against Postgres with a timeout."""
-    async with db_pools.pg_pool.acquire() as conn:
+    async with db_pools.readonly_pg_pool.acquire() as conn:
         rows = await conn.fetch(sql, timeout=timeout)
         return [dict(row) for row in rows]
 
@@ -102,7 +103,6 @@ async def summarize_results(question: str, results: list) -> str:
 
 
 async def run_analytics_query(question: str) -> str:
-    """Full text-to-SQL pipeline: generate SQL, validate, execute, summarize."""
     sql = await generate_sql(question)
 
     if sql.strip().upper() == "NO_QUERY":
@@ -110,6 +110,8 @@ async def run_analytics_query(question: str) -> str:
 
     if not is_safe_select(sql):
         return "I generated a query that didn't pass safety validation, so I won't run it. Try rephrasing your question."
+
+    sql = enforce_limit(sql)
 
     try:
         results = await execute_query(sql)
@@ -121,3 +123,10 @@ async def run_analytics_query(question: str) -> str:
 
     summary = await summarize_results(question, results)
     return summary
+
+def enforce_limit(sql: str, max_rows: int = 100) -> str:
+    """Ensures the query has a LIMIT clause; appends one if missing."""
+    sql_clean = sql.strip().rstrip(";").strip()
+    if _LIMIT_PATTERN.search(sql_clean):
+        return sql_clean
+    return f"{sql_clean} LIMIT {max_rows}"

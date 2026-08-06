@@ -3,12 +3,14 @@ from fastapi import FastAPI
 from app.core.config import settings
 from app.core.db import init_db_pools, close_db_pools, db_pools
 from app.services.rag import init_qdrant_collection
+from app.agents import orchestrator
 from app.api.router import router as rag_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db_pools()
     await init_qdrant_collection()
+    await orchestrator.init_agent_app()
     print("✅ Successfully connected to Postgres, Redis, and Qdrant.")
     yield
     await close_db_pools()

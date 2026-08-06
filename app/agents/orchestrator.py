@@ -1,31 +1,57 @@
-from typing import TypedDict, Literal
+import operator
+from typing import Annotated, TypedDict, Literal
 from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from app.services.rag import generate_rag_response, llm
 from app.services.analytics import run_analytics_query
+from app.core.config import settings
 
 
-# 1. Define State
 class AgentState(TypedDict):
     question: str
+    standalone_question: str
     intent: str
     response: str
+    history: Annotated[list, operator.add]
 
 
-# Structured output model for classification
 class RouteDecision(BaseModel):
     intent: Literal["rag", "analytics", "general"] = Field(
         description="The routing target: 'rag' for policy/docs, 'analytics' for DB/sql/metrics, 'general' for conversational/other."
     )
 
 
-# 2. Define Nodes
+def _format_history(history: list, max_turns: int = 3) -> str:
+    if not history:
+        return "No prior conversation."
+    recent = history[-max_turns:]
+    return "\n\n".join(f"User: {t['question']}\nAssistant: {t['response']}" for t in recent)
+
+
+async def contextualize_node(state: AgentState):
+    """Rewrites follow-up questions into standalone questions using conversation history."""
+    history = state.get("history", [])
+    question = state["question"]
+
+    if not history:
+        return {"standalone_question": question}
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", """Given the conversation history and a follow-up question, rewrite the follow-up into a standalone question that includes all necessary context. If the follow-up is already standalone, return it unchanged. Output ONLY the rewritten question, nothing else.
+
+Conversation history:
+{history}"""),
+        ("human", "{question}")
+    ])
+    chain = prompt | llm
+    result = await chain.ainvoke({"history": _format_history(history), "question": question})
+    return {"standalone_question": result.content.strip()}
+
 
 async def router_node(state: AgentState):
-    """Classifies user intent to decide graph execution branch."""
     classifier_llm = llm.with_structured_output(RouteDecision)
-
     prompt = ChatPromptTemplate.from_messages([
         ("system", """You are an enterprise query classifier.
 Categorize the user query into strictly one of these buckets:
@@ -34,58 +60,60 @@ Categorize the user query into strictly one of these buckets:
 - 'general': Greetings, chit-chat, programming questions, general knowledge."""),
         ("human", "{question}")
     ])
-
     chain = prompt | classifier_llm
-    decision = await chain.ainvoke({"question": state["question"]})
-
+    decision = await chain.ainvoke({"question": state["standalone_question"]})
     return {"intent": decision.intent}
 
 
 async def rag_node(state: AgentState):
-    """Handles company documentation and policy lookups using Qdrant."""
-    answer = await generate_rag_response(state["question"])
-    return {"response": answer}
+    answer = await generate_rag_response(state["standalone_question"])
+    return {"response": answer, "history": [{"question": state["question"], "response": answer}]}
 
 
 async def analytics_node(state: AgentState):
-    """Handles database analytics via Text-to-SQL."""
-    answer = await run_analytics_query(state["question"])
-    return {"response": answer}
+    answer = await run_analytics_query(state["standalone_question"])
+    return {"response": answer, "history": [{"question": state["question"], "response": answer}]}
 
 
 async def general_node(state: AgentState):
-    """Handles standard conversational prompts directly."""
-    res = await llm.ainvoke(state["question"])
-    return {"response": res.content}
+    res = await llm.ainvoke(state["standalone_question"])
+    return {"response": res.content, "history": [{"question": state["question"], "response": res.content}]}
 
 
-# 3. Define Conditional Routing Function
 def route_intent(state: AgentState) -> str:
     return state["intent"]
 
 
-# 4. Build LangGraph Workflow
 workflow = StateGraph(AgentState)
-
+workflow.add_node("contextualize", contextualize_node)
 workflow.add_node("router", router_node)
 workflow.add_node("rag", rag_node)
 workflow.add_node("analytics", analytics_node)
 workflow.add_node("general", general_node)
 
-workflow.set_entry_point("router")
+workflow.set_entry_point("contextualize")
+workflow.add_edge("contextualize", "router")
 
 workflow.add_conditional_edges(
     "router",
     route_intent,
-    {
-        "rag": "rag",
-        "analytics": "analytics",
-        "general": "general"
-    }
+    {"rag": "rag", "analytics": "analytics", "general": "general"}
 )
 
 workflow.add_edge("rag", END)
 workflow.add_edge("analytics", END)
 workflow.add_edge("general", END)
 
-agent_app = workflow.compile()
+# Compiled graph app - set during FastAPI startup via init_agent_app()
+agent_app = None
+_checkpointer = None
+
+
+async def init_agent_app():
+    """Initializes the Redis checkpointer and compiles the graph with memory support."""
+    global agent_app, _checkpointer
+    redis_url = f"redis://{settings.REDIS_HOST}:{settings.REDIS_PORT}"
+    _checkpointer = AsyncRedisSaver(redis_url=redis_url)
+    await _checkpointer.asetup()
+    agent_app = workflow.compile(checkpointer=_checkpointer)
+    print("✅ LangGraph compiled with Redis checkpointer (conversation memory enabled).")

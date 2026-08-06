@@ -46,12 +46,15 @@ FastAPI-based enterprise AI assistant with:
 - `QDRANT_HOST`
 - `QDRANT_PORT`
 - `GROQ_API_KEY`
+- `ANALYTICS_DB_USER`
+- `ANALYTICS_DB_PASSWORD`
 
 ## Security Notes
 
 - Do not commit `.env` or any real credentials.
 - Rotate any API key that was ever committed or shared.
 - Keep sample data only under `data/`; place generated outputs under `data/generated/`.
+- Create the read-only analytics role with `python scripts/create_readonly_role.py` after setting the analytics DB credentials.
 
 ## Additional Project Docs
 
