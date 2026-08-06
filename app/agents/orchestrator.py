@@ -3,6 +3,7 @@ from langgraph.graph import StateGraph, END
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from app.services.rag import generate_rag_response, llm
+from app.services.analytics import run_analytics_query
 
 
 # 1. Define State
@@ -47,8 +48,9 @@ async def rag_node(state: AgentState):
 
 
 async def analytics_node(state: AgentState):
-    """Placeholder for PostgreSQL analytics/text-to-SQL engine."""
-    return {"response": f"📊 [Analytics Engine]: Querying PostgreSQL database for metrics on: '{state['question']}'"}
+    """Handles database analytics via Text-to-SQL."""
+    answer = await run_analytics_query(state["question"])
+    return {"response": answer}
 
 
 async def general_node(state: AgentState):

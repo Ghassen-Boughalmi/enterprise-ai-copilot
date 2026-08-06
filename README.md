@@ -4,6 +4,7 @@ FastAPI-based enterprise AI assistant with:
 - RAG over internal policy documents (Qdrant)
 - Async infrastructure integrations (PostgreSQL, Redis)
 - Multi-step orchestration scaffold (LangGraph)
+- Analytics node for PostgreSQL text-to-SQL with read-only safety guardrails
 
 ## Quick Start
 
@@ -24,6 +25,12 @@ FastAPI-based enterprise AI assistant with:
 - `POST /rag/search`
 - `POST /rag/generate`
 - `POST /rag/chat`
+
+## Analytics Workflow
+
+- The analytics node routes questions to a guarded text-to-SQL pipeline.
+- The database seed script lives in `scripts/seed_db.py` and creates sample `employees` and `transactions` tables.
+- The generated SQL is constrained to single read-only `SELECT` queries.
 
 ## Required Environment Variables
 

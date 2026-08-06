@@ -1,0 +1,123 @@
+import re
+from app.core.db import db_pools
+from app.services.rag import llm
+from langchain_core.prompts import ChatPromptTemplate
+
+# Hardcoded schema description (kept simple and explicit for the LLM's grounding).
+# Update this manually if the schema changes.
+SCHEMA_DESCRIPTION = """
+Table: employees
+  - id (INTEGER, primary key)
+  - name (VARCHAR)
+  - role (VARCHAR)
+  - department (VARCHAR)
+  - salary (NUMERIC)
+  - hired_date (DATE)
+
+Table: transactions
+  - id (INTEGER, primary key)
+  - employee_id (INTEGER, foreign key -> employees.id)
+  - category (VARCHAR)
+  - amount (NUMERIC)
+  - department (VARCHAR)
+  - transaction_date (DATE)
+"""
+
+SQL_SYSTEM_PROMPT = """You are a PostgreSQL expert. Given the schema below, write a single, safe, read-only SQL SELECT query that answers the user's question.
+
+Rules:
+- ONLY output the raw SQL query, nothing else. No markdown, no explanation, no backticks.
+- ONLY use SELECT statements. Never use INSERT, UPDATE, DELETE, DROP, ALTER, TRUNCATE, or any DDL/DML.
+- Never use multiple statements separated by semicolons.
+- Use table/column names exactly as given in the schema.
+- Always include any columns directly relevant to answering the question (e.g. if asked about salary, SELECT the salary column, not just the name).
+- If the question cannot be answered with the given schema, output exactly: NO_QUERY
+
+Schema:
+{schema}
+"""
+
+SUMMARY_SYSTEM_PROMPT = """You are an Enterprise AI Co-Pilot. Given a user's question and the raw SQL query results below, 
+write a concise, human-friendly answer. Use natural language, mention specific numbers/names from the data.
+If the results are empty, say no matching data was found.
+
+Question: {question}
+Query Results: {results}
+"""
+
+# Basic safety guardrail: only allow single SELECT statements
+_FORBIDDEN_KEYWORDS = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|EXECUTE|CALL)\b",
+    re.IGNORECASE
+)
+
+
+def is_safe_select(sql: str) -> bool:
+    """Validates that the SQL is a single, read-only SELECT statement."""
+    sql_clean = sql.strip().rstrip(";").strip()
+
+    if not sql_clean:
+        return False
+    if not sql_clean.upper().startswith("SELECT"):
+        return False
+    if ";" in sql_clean:
+        # Reject stacked statements
+        return False
+    if _FORBIDDEN_KEYWORDS.search(sql_clean):
+        return False
+
+    return True
+
+
+async def generate_sql(question: str) -> str:
+    """Uses the LLM to convert a natural language question into a SQL query."""
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SQL_SYSTEM_PROMPT),
+        ("human", "{question}")
+    ])
+    chain = prompt | llm
+    response = await chain.ainvoke({"schema": SCHEMA_DESCRIPTION, "question": question})
+    # Strip potential markdown code fences just in case the LLM adds them
+    sql = response.content.strip()
+    sql = re.sub(r"^```sql\s*|^```\s*|```$", "", sql, flags=re.IGNORECASE | re.MULTILINE).strip()
+    return sql
+
+
+async def execute_query(sql: str, timeout: float = 5.0):
+    """Executes a validated read-only SQL query against Postgres with a timeout."""
+    async with db_pools.pg_pool.acquire() as conn:
+        rows = await conn.fetch(sql, timeout=timeout)
+        return [dict(row) for row in rows]
+
+
+async def summarize_results(question: str, results: list) -> str:
+    """Uses the LLM to turn raw query results into a natural-language answer."""
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SUMMARY_SYSTEM_PROMPT),
+        ("human", "Summarize the results for me.")
+    ])
+    chain = prompt | llm
+    response = await chain.ainvoke({"question": question, "results": str(results)})
+    return response.content
+
+
+async def run_analytics_query(question: str) -> str:
+    """Full text-to-SQL pipeline: generate SQL, validate, execute, summarize."""
+    sql = await generate_sql(question)
+
+    if sql.strip().upper() == "NO_QUERY":
+        return "I couldn't map that question to the available data (employees and transactions records)."
+
+    if not is_safe_select(sql):
+        return "I generated a query that didn't pass safety validation, so I won't run it. Try rephrasing your question."
+
+    try:
+        results = await execute_query(sql)
+    except Exception as e:
+        return f"The query failed to execute: {e}"
+
+    if not results:
+        return "No matching data was found for that query."
+
+    summary = await summarize_results(question, results)
+    return summary
