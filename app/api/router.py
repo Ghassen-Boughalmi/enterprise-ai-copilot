@@ -1,51 +1,14 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
 from app.services.rag import ingest_document, search_knowledge_base, generate_rag_response
 from app.agents import orchestrator
+from app.api.schemas import (
+    IngestRequest, IngestResponse,
+    SearchRequest, SearchResponse,
+    GenerateResponse,
+    ChatRequest, ChatResponse,
+)
 
 router = APIRouter(prefix="/rag", tags=["RAG"])
-
-
-class IngestRequest(BaseModel):
-    file_path: str = Field(default="data/company_policy.md", description="Path to the document to ingest")
-
-
-class IngestResponse(BaseModel):
-    status: str
-    file_path: str
-    chunks_ingested: int
-
-
-class SearchRequest(BaseModel):
-    query: str
-    limit: int = Field(default=3, ge=1, le=20)
-
-
-class SearchResult(BaseModel):
-    score: float | None
-    content: str
-    source: str
-
-
-class SearchResponse(BaseModel):
-    query: str
-    results: list[SearchResult]
-
-
-class GenerateResponse(BaseModel):
-    query: str
-    answer: str
-
-
-class ChatRequest(BaseModel):
-    message: str
-    thread_id: str = Field(default="default", description="Conversation thread identifier for memory")
-
-
-class ChatResponse(BaseModel):
-    query: str
-    response: str
-    thread_id: str
 
 
 @router.post("/ingest", response_model=IngestResponse)
