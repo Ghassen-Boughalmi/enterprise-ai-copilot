@@ -1,10 +1,17 @@
+import os
+from app.core.config import settings
+
+os.environ["LANGCHAIN_TRACING_V2"] = str(settings.LANGCHAIN_TRACING_V2).lower()
+os.environ["LANGCHAIN_API_KEY"] = settings.LANGCHAIN_API_KEY
+os.environ["LANGCHAIN_PROJECT"] = settings.LANGCHAIN_PROJECT
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from app.core.config import settings
 from app.core.db import init_db_pools, close_db_pools, db_pools
 from app.services.rag import init_qdrant_collection
 from app.agents import orchestrator
 from app.api.router import router as rag_router
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -16,8 +23,10 @@ async def lifespan(app: FastAPI):
     await close_db_pools()
     print("🛑 Closed database connections.")
 
+
 app = FastAPI(title=settings.PROJECT_NAME, lifespan=lifespan)
 app.include_router(rag_router)
+
 
 @app.get("/health")
 async def health_check():
@@ -30,6 +39,7 @@ async def health_check():
         "redis": redis_ping,
         "qdrant": "connected"
     }
+
 
 if __name__ == "__main__":
     import uvicorn

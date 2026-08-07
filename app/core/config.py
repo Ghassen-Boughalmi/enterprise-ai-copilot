@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     ANALYTICS_DB_USER: str = "readonly_ai"
     ANALYTICS_DB_PASSWORD: str
 
+    LANGCHAIN_TRACING_V2: bool = False
+    LANGCHAIN_API_KEY: str = ""
+    LANGCHAIN_PROJECT: str = "enterprise-ai-copilot"
+
     @property
     def ASYNC_DATABASE_URI(self) -> str:
         return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"

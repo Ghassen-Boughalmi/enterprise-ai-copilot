@@ -32,6 +32,12 @@ FastAPI-based enterprise AI assistant with:
 - The database seed script lives in `scripts/seed_db.py` and creates sample `employees` and `transactions` tables.
 - The generated SQL is constrained to single read-only `SELECT` queries.
 
+## Observability
+
+- LangSmith tracing is enabled entirely through environment variables.
+- Set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`, and `LANGCHAIN_PROJECT` in `.env` to capture per-node latency, token usage, cost, prompts, and responses.
+- The threaded follow-up flow is handled by the `contextualize` step before routing, so short follow-up questions are rewritten into standalone questions before the intent classifier decides whether the request goes to RAG, analytics, or general chat.
+
 ## Required Environment Variables
 
 - `PROJECT_NAME`
