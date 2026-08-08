@@ -90,14 +90,15 @@ async def generate_sql(question: str) -> str:
     ])
     chain = prompt | llm
     response = await chain.ainvoke({"schema": SCHEMA_DESCRIPTION, "question": question})
+    sql = str(response.content).strip()
     # Strip potential markdown code fences just in case the LLM adds them
-    sql = response.content.strip()
     sql = re.sub(r"^```sql\s*|^```\s*|```$", "", sql, flags=re.IGNORECASE | re.MULTILINE).strip()
     return sql
 
 
-async def execute_query(sql: str, timeout: float = 5.0):
+async def execute_query(sql: str, timeout: float = 5.0) -> list[dict]:
     """Executes a validated read-only SQL query against Postgres with a timeout."""
+    assert db_pools.readonly_pg_pool is not None, "Read-only pool not initialized"
     async with db_pools.readonly_pg_pool.acquire() as conn:
         rows = await conn.fetch(sql, timeout=timeout)
         return [dict(row) for row in rows]
@@ -111,7 +112,7 @@ async def summarize_results(question: str, results: list) -> str:
     ])
     chain = prompt | llm
     response = await chain.ainvoke({"question": question, "results": str(results)})
-    return response.content
+    return str(response.content)
 
 
 async def run_analytics_query(question: str) -> str:

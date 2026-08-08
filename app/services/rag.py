@@ -1,14 +1,15 @@
 import os
 
 from langchain_community.document_loaders import TextLoader
-from langchain_community.embeddings import FastEmbedEmbeddings
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from qdrant_client.models import Distance, VectorParams
+from langchain_community.embeddings import FastEmbedEmbeddings
+from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate
+from pydantic import SecretStr
+from qdrant_client.models import Distance, VectorParams, PointStruct
 
-from app.core.config import settings
 from app.core.db import db_pools
+from app.core.config import settings
 
 # Name for our vector collection in Qdrant
 COLLECTION_NAME = "enterprise_knowledge"
@@ -17,9 +18,7 @@ COLLECTION_NAME = "enterprise_knowledge"
 embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
 
 # LLM for generation (Groq - free tier, fast)
-llm = ChatGroq(
-    model="llama-3.3-70b-versatile", temperature=0, api_key=settings.GROQ_API_KEY
-)
+llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0, api_key=SecretStr(settings.GROQ_API_KEY))
 
 SYSTEM_PROMPT = """You are an Enterprise AI Co-Pilot. Answer the user's question accurately based strictly on the provided context.
 If the context does not contain enough information, say you don't know based on internal policies.
@@ -31,6 +30,7 @@ Context:
 
 async def init_qdrant_collection():
     """Ensures the Qdrant vector collection exists."""
+    assert db_pools.qdrant_client is not None, "Qdrant client not initialized"
     client = db_pools.qdrant_client
     collections = await client.get_collections()
     collection_names = [c.name for c in collections.collections]
@@ -39,12 +39,12 @@ async def init_qdrant_collection():
         # BAAI/bge-small-en-v1.5 produces 384-dimensional vectors
         await client.create_collection(
             collection_name=COLLECTION_NAME,
-            vectors_config=VectorParams(size=384, distance=Distance.COSINE),
+            vectors_config=VectorParams(size=384, distance=Distance.COSINE)
         )
         print(f"📦 Created Qdrant collection: '{COLLECTION_NAME}'")
 
 
-async def ingest_document(file_path: str):
+async def ingest_document(file_path: str) -> int:
     """Loads a document, chunks it, generates embeddings, and uploads to Qdrant."""
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
@@ -54,49 +54,57 @@ async def ingest_document(file_path: str):
     docs = loader.load()
 
     # 2. Chunk Document into Overlapping Windows
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50)
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=300,
+        chunk_overlap=50
+    )
     chunks = text_splitter.split_documents(docs)
     print(f"📄 Split {file_path} into {len(chunks)} chunks.")
 
-    # 3. Generate Embeddings & Prepare Qdrant Payloads
+    # 3. Generate Embeddings & Prepare Qdrant Points
     texts = [chunk.page_content for chunk in chunks]
     vectors = embeddings.embed_documents(texts)
 
     points = []
     for idx, (text, vector) in enumerate(zip(texts, vectors)):
         points.append(
-            {
-                "id": idx + 1,
-                "vector": vector,
-                "payload": {"content": text, "source": file_path},
-            }
+            PointStruct(
+                id=idx + 1,
+                vector=vector,
+                payload={"content": text, "source": file_path}
+            )
         )
 
     # 4. Upsert into Qdrant
-    await db_pools.qdrant_client.upsert(collection_name=COLLECTION_NAME, points=points)
+    assert db_pools.qdrant_client is not None, "Qdrant client not initialized"
+    await db_pools.qdrant_client.upsert(
+        collection_name=COLLECTION_NAME,
+        points=points
+    )
     print(f"✅ Successfully ingested {len(points)} vector chunks into Qdrant!")
     return len(points)
 
 
-async def search_knowledge_base(query: str, limit: int = 3):
+async def search_knowledge_base(query: str, limit: int = 3) -> list[dict]:
     """Searches Qdrant for the most contextually relevant document chunks."""
-    # Generate query embedding vector
     query_vector = embeddings.embed_query(query)
 
-    # Execute vector similarity search in Qdrant
+    assert db_pools.qdrant_client is not None, "Qdrant client not initialized"
     response = await db_pools.qdrant_client.query_points(
-        collection_name=COLLECTION_NAME, query=query_vector, limit=limit
+        collection_name=COLLECTION_NAME,
+        query=query_vector,
+        limit=limit
     )
 
-    # Format and return hits
-    return [
-        {
+    results = []
+    for point in response.points:
+        payload = point.payload or {}
+        results.append({
             "score": point.score,
-            "content": point.payload.get("content", ""),
-            "source": point.payload.get("source", ""),
-        }
-        for point in response.points
-    ]
+            "content": payload.get("content", ""),
+            "source": payload.get("source", "")
+        })
+    return results
 
 
 async def generate_rag_response(query: str) -> str:
@@ -108,10 +116,11 @@ async def generate_rag_response(query: str) -> str:
 
     context_text = "\n\n---\n\n".join([item["content"] for item in results])
 
-    prompt = ChatPromptTemplate.from_messages(
-        [("system", SYSTEM_PROMPT), ("human", "{question}")]
-    )
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT),
+        ("human", "{question}")
+    ])
 
     chain = prompt | llm
     response = await chain.ainvoke({"context": context_text, "question": query})
-    return response.content
+    return str(response.content)

@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     LANGCHAIN_API_KEY: str = ""
     LANGCHAIN_PROJECT: str = "enterprise-ai-copilot"
 
+    model_config = SettingsConfigDict(env_file=".env")
+
     @property
     def ASYNC_DATABASE_URI(self) -> str:
         return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
@@ -34,7 +36,5 @@ class Settings(BaseSettings):
     def ANALYTICS_DATABASE_URI(self) -> str:
         return f"postgresql://{self.ANALYTICS_DB_USER}:{self.ANALYTICS_DB_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
-
-settings = Settings()
+settings = Settings()  # type: ignore[call-arg]  # pydantic-settings loads required fields from .env at runtime
