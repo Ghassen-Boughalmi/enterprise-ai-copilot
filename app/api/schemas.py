@@ -2,7 +2,9 @@ from pydantic import BaseModel, Field
 
 
 class IngestRequest(BaseModel):
-    file_path: str = Field(default="data/company_policy.md", description="Path to the document to ingest")
+    file_path: str = Field(
+        default="data/company_policy.md", description="Path to the document to ingest"
+    )
 
 
 class IngestResponse(BaseModel):
@@ -34,7 +36,9 @@ class GenerateResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
-    thread_id: str = Field(default="default", description="Conversation thread identifier for memory")
+    thread_id: str = Field(
+        default="default", description="Conversation thread identifier for memory"
+    )
 
 
 class ChatResponse(BaseModel):

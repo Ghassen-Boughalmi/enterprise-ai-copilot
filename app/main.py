@@ -1,4 +1,5 @@
 import os
+
 from app.core.config import settings
 
 os.environ["LANGCHAIN_TRACING_V2"] = str(settings.LANGCHAIN_TRACING_V2).lower()
@@ -6,11 +7,13 @@ os.environ["LANGCHAIN_API_KEY"] = settings.LANGCHAIN_API_KEY
 os.environ["LANGCHAIN_PROJECT"] = settings.LANGCHAIN_PROJECT
 
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
-from app.core.db import init_db_pools, close_db_pools, db_pools
-from app.services.rag import init_qdrant_collection
+
 from app.agents import orchestrator
 from app.api.router import router as rag_router
+from app.core.db import close_db_pools, db_pools, init_db_pools
+from app.services.rag import init_qdrant_collection
 
 
 @asynccontextmanager
@@ -37,10 +40,11 @@ async def health_check():
         "status": "healthy",
         "postgres": pg_res == 1,
         "redis": redis_ping,
-        "qdrant": "connected"
+        "qdrant": "connected",
     }
 
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)

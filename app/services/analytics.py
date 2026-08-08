@@ -1,7 +1,12 @@
+import logging
 import re
+
+from langchain_core.prompts import ChatPromptTemplate
+
 from app.core.db import db_pools
 from app.services.rag import llm
-from langchain_core.prompts import ChatPromptTemplate
+
+logger = logging.getLogger(__name__)
 
 # Hardcoded schema description (kept simple and explicit for the LLM's grounding).
 # Update this manually if the schema changes.
@@ -53,6 +58,7 @@ _FORBIDDEN_KEYWORDS = re.compile(
 
 _LIMIT_PATTERN = re.compile(r"\bLIMIT\s+\d+\b", re.IGNORECASE)
 
+
 def is_safe_select(sql: str) -> bool:
     """Validates that the SQL is a single, read-only SELECT statement."""
     sql_clean = sql.strip().rstrip(";").strip()
@@ -64,10 +70,16 @@ def is_safe_select(sql: str) -> bool:
     if ";" in sql_clean:
         # Reject stacked statements
         return False
-    if _FORBIDDEN_KEYWORDS.search(sql_clean):
-        return False
 
-    return True
+    return not _FORBIDDEN_KEYWORDS.search(sql_clean)
+
+
+def enforce_limit(sql: str, max_rows: int = 100) -> str:
+    """Ensures the query has a LIMIT clause; appends one if missing."""
+    sql_clean = sql.strip().rstrip(";").strip()
+    if _LIMIT_PATTERN.search(sql_clean):
+        return sql_clean
+    return f"{sql_clean} LIMIT {max_rows}"
 
 
 async def generate_sql(question: str) -> str:
@@ -103,6 +115,7 @@ async def summarize_results(question: str, results: list) -> str:
 
 
 async def run_analytics_query(question: str) -> str:
+    """Full text-to-SQL pipeline: generate SQL, validate, execute, summarize."""
     sql = await generate_sql(question)
 
     if sql.strip().upper() == "NO_QUERY":
@@ -115,7 +128,8 @@ async def run_analytics_query(question: str) -> str:
 
     try:
         results = await execute_query(sql)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — intentional catch-all around a dynamically generated query, logged above
+        logger.exception("Analytics query execution failed. SQL: %s", sql)
         return f"The query failed to execute: {e}"
 
     if not results:
@@ -123,10 +137,3 @@ async def run_analytics_query(question: str) -> str:
 
     summary = await summarize_results(question, results)
     return summary
-
-def enforce_limit(sql: str, max_rows: int = 100) -> str:
-    """Ensures the query has a LIMIT clause; appends one if missing."""
-    sql_clean = sql.strip().rstrip(";").strip()
-    if _LIMIT_PATTERN.search(sql_clean):
-        return sql_clean
-    return f"{sql_clean} LIMIT {max_rows}"
