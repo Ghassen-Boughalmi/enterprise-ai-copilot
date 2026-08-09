@@ -1,3 +1,4 @@
+import hashlib
 import os
 
 from langchain_community.document_loaders import TextLoader
@@ -14,11 +15,22 @@ from app.core.config import settings
 # Name for our vector collection in Qdrant
 COLLECTION_NAME = "enterprise_knowledge"
 
+# Restrict document ingestion to this directory only (prevents path traversal)
+ALLOWED_DATA_DIR = os.path.abspath("data")
+
 # Use local fast embeddings (runs on CPU without requiring an OpenAI API key)
 embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
 
-# LLM for generation (Groq - free tier, fast)
+# Full-quality LLM for generation (answers, summaries — needs real reasoning)
 llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0, api_key=SecretStr(settings.GROQ_API_KEY))
+
+# Cheaper/faster LLM for lightweight tasks (classification, rewriting, SQL generation)
+fast_llm = ChatGroq(
+    model="llama-3.1-8b-instant",
+    temperature=0,
+    max_tokens=300,
+    api_key=SecretStr(settings.GROQ_API_KEY),
+)
 
 SYSTEM_PROMPT = """You are an Enterprise AI Co-Pilot. Answer the user's question accurately based strictly on the provided context.
 If the context does not contain enough information, say you don't know based on internal policies.
@@ -45,12 +57,17 @@ async def init_qdrant_collection():
 
 
 async def ingest_document(file_path: str) -> int:
-    """Loads a document, chunks it, generates embeddings, and uploads to Qdrant."""
-    if not os.path.exists(file_path):
+    """Loads a document, chunks it, generates embeddings, and uploads to Qdrant.
+    file_path must resolve inside ALLOWED_DATA_DIR to prevent path traversal."""
+    full_path = os.path.abspath(file_path)
+    if not full_path.startswith(ALLOWED_DATA_DIR):
+        raise ValueError(f"file_path must be inside the '{ALLOWED_DATA_DIR}' directory")
+
+    if not os.path.exists(full_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
     # 1. Load Document
-    loader = TextLoader(file_path, encoding="utf-8")
+    loader = TextLoader(full_path, encoding="utf-8")
     docs = loader.load()
 
     # 2. Chunk Document into Overlapping Windows
@@ -107,8 +124,23 @@ async def search_knowledge_base(query: str, limit: int = 3) -> list[dict]:
     return results
 
 
+def _rag_cache_key(query: str) -> str:
+    normalized = query.strip().lower()
+    digest = hashlib.sha256(normalized.encode()).hexdigest()
+    return f"rag_cache:{digest}"
+
+
 async def generate_rag_response(query: str) -> str:
-    """Retrieves context and generates a natural-language answer using the LLM."""
+    """Retrieves context and generates a natural-language answer using the LLM.
+    Caches identical (case/whitespace-insensitive) queries in Redis for 1 hour
+    to avoid paying for repeated LLM calls on the same question."""
+    cache_key = _rag_cache_key(query)
+
+    if db_pools.redis_client is not None:
+        cached = await db_pools.redis_client.get(cache_key)
+        if cached:
+            return cached
+
     results = await search_knowledge_base(query=query, limit=3)
 
     if not results:
@@ -123,4 +155,9 @@ async def generate_rag_response(query: str) -> str:
 
     chain = prompt | llm
     response = await chain.ainvoke({"context": context_text, "question": query})
-    return str(response.content)
+    answer = str(response.content)
+
+    if db_pools.redis_client is not None:
+        await db_pools.redis_client.set(cache_key, answer, ex=3600)
+
+    return answer

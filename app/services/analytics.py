@@ -4,7 +4,7 @@ import re
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.core.db import db_pools
-from app.services.rag import llm
+from app.services.rag import fast_llm, llm
 
 logger = logging.getLogger(__name__)
 
@@ -83,12 +83,13 @@ def enforce_limit(sql: str, max_rows: int = 100) -> str:
 
 
 async def generate_sql(question: str) -> str:
-    """Uses the LLM to convert a natural language question into a SQL query."""
+    """Uses a fast/cheap LLM to convert a natural language question into a SQL query.
+    SQL generation from a fixed schema doesn't need the full reasoning model."""
     prompt = ChatPromptTemplate.from_messages([
         ("system", SQL_SYSTEM_PROMPT),
         ("human", "{question}")
     ])
-    chain = prompt | llm
+    chain = prompt | fast_llm
     response = await chain.ainvoke({"schema": SCHEMA_DESCRIPTION, "question": question})
     sql = str(response.content).strip()
     # Strip potential markdown code fences just in case the LLM adds them
@@ -105,7 +106,7 @@ async def execute_query(sql: str, timeout: float = 5.0) -> list[dict]:
 
 
 async def summarize_results(question: str, results: list) -> str:
-    """Uses the LLM to turn raw query results into a natural-language answer."""
+    """Uses the full LLM to turn raw query results into a natural-language answer."""
     prompt = ChatPromptTemplate.from_messages([
         ("system", SUMMARY_SYSTEM_PROMPT),
         ("human", "Summarize the results for me.")
@@ -113,6 +114,16 @@ async def summarize_results(question: str, results: list) -> str:
     chain = prompt | llm
     response = await chain.ainvoke({"question": question, "results": str(results)})
     return str(response.content)
+
+
+def _try_trivial_summary(results: list[dict]) -> str | None:
+    """If the query returned exactly one row with exactly one column (e.g. a COUNT
+    or SUM), format it directly without spending an LLM call on summarization."""
+    if len(results) == 1 and len(results[0]) == 1:
+        key, value = next(iter(results[0].items()))
+        label = key.replace("_", " ")
+        return f"The {label} is {value}."
+    return None
 
 
 async def run_analytics_query(question: str) -> str:
@@ -135,6 +146,10 @@ async def run_analytics_query(question: str) -> str:
 
     if not results:
         return "No matching data was found for that query."
+
+    trivial = _try_trivial_summary(results)
+    if trivial is not None:
+        return trivial
 
     summary = await summarize_results(question, results)
     return summary

@@ -6,7 +6,7 @@ from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 
-from app.services.rag import generate_rag_response, llm
+from app.services.rag import generate_rag_response, llm, fast_llm
 from app.services.analytics import run_analytics_query
 from app.core.config import settings
 
@@ -25,6 +25,12 @@ class RouteDecision(BaseModel):
     )
 
 
+# Short/ambiguous questions are worth checking against history; long, clearly
+# standalone questions skip the contextualize LLM call entirely to save cost.
+_PRONOUN_HINTS = {"it", "that", "this", "they", "them", "he", "she", "his", "her", "their"}
+_AMBIGUOUS_WORD_THRESHOLD = 6
+
+
 def _format_history(history: list, max_turns: int = 3) -> str:
     """Formats the last N turns of conversation into a plain-text block for prompt context."""
     if not history:
@@ -33,12 +39,24 @@ def _format_history(history: list, max_turns: int = 3) -> str:
     return "\n\n".join(f"User: {t['question']}\nAssistant: {t['response']}" for t in recent)
 
 
+def _looks_ambiguous(question: str) -> bool:
+    """Heuristic: short questions or ones containing an unresolved pronoun likely
+    need history context to be understood correctly."""
+    words = question.strip().split()
+    if len(words) <= _AMBIGUOUS_WORD_THRESHOLD:
+        return True
+    return any(w.strip("?.,!").lower() in _PRONOUN_HINTS for w in words)
+
+
 async def contextualize_node(state: AgentState):
-    """Rewrites follow-up questions into standalone questions using conversation history."""
+    """Rewrites follow-up questions into standalone questions using conversation
+    history — but only calls the LLM when the question is genuinely short or
+    contains an ambiguous pronoun, to avoid paying for a rewrite on questions
+    that are already standalone."""
     history = state.get("history", [])
     question = state["question"]
 
-    if not history:
+    if not history or not _looks_ambiguous(question):
         return {"standalone_question": question}
 
     prompt = ChatPromptTemplate.from_messages([
@@ -48,15 +66,16 @@ Conversation history:
 {history}"""),
         ("human", "{question}")
     ])
-    chain = prompt | llm
+    chain = prompt | fast_llm
     result = await chain.ainvoke({"history": _format_history(history), "question": question})
     return {"standalone_question": str(result.content).strip()}
 
 
 async def router_node(state: AgentState):
     """Classifies the standalone question into rag / analytics / general so the graph
-    can branch to the right specialized node."""
-    classifier_llm = llm.with_structured_output(RouteDecision)
+    can branch to the right specialized node. Uses the cheap/fast model since
+    3-way classification doesn't need full reasoning capability."""
+    classifier_llm = fast_llm.with_structured_output(RouteDecision)
     prompt = ChatPromptTemplate.from_messages([
         ("system", """You are an enterprise query classifier.
 Categorize the user query into strictly one of these buckets:
