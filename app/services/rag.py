@@ -134,6 +134,10 @@ async def ingest_document(file_path: str) -> int:
         collection_name=COLLECTION_NAME,
         points=points
     )
+
+    # 5. The knowledge base changed, so every cached RAG answer may now be stale.
+    await invalidate_rag_cache()
+
     print(f"✅ Successfully ingested {len(points)} vector chunks into Qdrant!")
     return len(points)
 
@@ -160,19 +164,46 @@ async def search_knowledge_base(query: str, limit: int = 3) -> list[dict]:
     return results
 
 
-def _rag_cache_key(query: str) -> str:
+# Redis counter that is part of every RAG cache key. Bumping it on ingest makes
+# all previously cached answers unreachable at once (they then expire via TTL),
+# which is O(1) and avoids scanning/deleting individual keys.
+RAG_CACHE_VERSION_KEY = "rag_cache:version"
+RAG_CACHE_TTL_SECONDS = 3600
+
+
+def _rag_cache_key(query: str, version: str) -> str:
+    """Cache key for a query under a given knowledge-base version.
+    Case- and surrounding-whitespace-insensitive."""
     normalized = query.strip().lower()
     digest = hashlib.sha256(normalized.encode()).hexdigest()
-    return f"rag_cache:{digest}"
+    return f"rag_cache:v{version}:{digest}"
+
+
+async def _current_cache_version() -> str:
+    """Reads the knowledge-base version; "0" until the first ingest bumps it."""
+    assert db_pools.redis_client is not None
+    return await db_pools.redis_client.get(RAG_CACHE_VERSION_KEY) or "0"
+
+
+async def invalidate_rag_cache() -> None:
+    """Marks every cached RAG answer as stale. Call after any change to the
+    documents in Qdrant (ingest, re-ingest, delete)."""
+    if db_pools.redis_client is not None:
+        await db_pools.redis_client.incr(RAG_CACHE_VERSION_KEY)
 
 
 async def generate_rag_response(query: str) -> str:
     """Retrieves context and generates a natural-language answer using the LLM.
     Caches identical (case/whitespace-insensitive) queries in Redis for 1 hour
-    to avoid paying for repeated LLM calls on the same question."""
-    cache_key = _rag_cache_key(query)
-
+    to avoid paying for repeated LLM calls on the same question. The cache is
+    invalidated whenever documents are ingested, so answers never outlive the
+    documents they were based on."""
+    cache_key = None
     if db_pools.redis_client is not None:
+        # Read the version once, before retrieval: if an ingest happens while this
+        # answer is being generated, it gets stored under the old version and is
+        # never served afterwards.
+        cache_key = _rag_cache_key(query, await _current_cache_version())
         cached = await db_pools.redis_client.get(cache_key)
         if cached:
             return cached
@@ -193,7 +224,7 @@ async def generate_rag_response(query: str) -> str:
     response = await chain.ainvoke({"context": context_text, "question": query})
     answer = str(response.content)
 
-    if db_pools.redis_client is not None:
-        await db_pools.redis_client.set(cache_key, answer, ex=3600)
+    if db_pools.redis_client is not None and cache_key is not None:
+        await db_pools.redis_client.set(cache_key, answer, ex=RAG_CACHE_TTL_SECONDS)
 
     return answer
