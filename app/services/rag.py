@@ -1,22 +1,49 @@
 import hashlib
 import os
+import uuid
 
 from langchain_community.document_loaders import TextLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import FastEmbedEmbeddings
-from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_groq import ChatGroq
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import SecretStr
-from qdrant_client.models import Distance, VectorParams, PointStruct
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    MatchValue,
+    PointStruct,
+    VectorParams,
+)
 
-from app.core.db import db_pools
 from app.core.config import settings
+from app.core.db import db_pools
 
 # Name for our vector collection in Qdrant
 COLLECTION_NAME = "enterprise_knowledge"
 
 # Restrict document ingestion to this directory only (prevents path traversal)
 ALLOWED_DATA_DIR = os.path.abspath("data")
+
+# Fixed namespace for deterministic chunk IDs. Never change it: every stored
+# point's ID is derived from it, so changing it would orphan existing chunks.
+_CHUNK_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "enterprise-ai-copilot/rag-chunks")
+
+
+def normalize_source(full_path: str) -> str:
+    """Canonical name for a document: its path relative to the working directory,
+    with forward slashes. "data/x.md", "./data/x.md" and "data\\x.md" all map to the
+    same name, so the same file always gets the same chunk IDs."""
+    return os.path.relpath(full_path).replace(os.sep, "/")
+
+
+def chunk_id(source: str, index: int) -> str:
+    """Deterministic, globally unique Qdrant point ID for chunk `index` of `source`.
+    Using a per-document UUID (instead of a plain 1, 2, 3 counter) stops one
+    document's chunks from overwriting another's in the shared collection."""
+    return str(uuid.uuid5(_CHUNK_ID_NAMESPACE, f"{source}#{index}"))
 
 # Use local fast embeddings (runs on CPU without requiring an OpenAI API key)
 embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
@@ -79,6 +106,7 @@ async def ingest_document(file_path: str) -> int:
     print(f"📄 Split {file_path} into {len(chunks)} chunks.")
 
     # 3. Generate Embeddings & Prepare Qdrant Points
+    source = normalize_source(full_path)
     texts = [chunk.page_content for chunk in chunks]
     vectors = embeddings.embed_documents(texts)
 
@@ -86,14 +114,22 @@ async def ingest_document(file_path: str) -> int:
     for idx, (text, vector) in enumerate(zip(texts, vectors)):
         points.append(
             PointStruct(
-                id=idx + 1,
+                id=chunk_id(source, idx),
                 vector=vector,
-                payload={"content": text, "source": file_path}
+                payload={"content": text, "source": source}
             )
         )
 
-    # 4. Upsert into Qdrant
+    # 4. Remove this document's previous chunks, then upsert the new ones.
+    # Deleting first matters when a re-ingested file got shorter: otherwise its
+    # old trailing chunks would stay in the index and keep showing up in search.
     assert db_pools.qdrant_client is not None, "Qdrant client not initialized"
+    await db_pools.qdrant_client.delete(
+        collection_name=COLLECTION_NAME,
+        points_selector=FilterSelector(
+            filter=Filter(must=[FieldCondition(key="source", match=MatchValue(value=source))])
+        ),
+    )
     await db_pools.qdrant_client.upsert(
         collection_name=COLLECTION_NAME,
         points=points
