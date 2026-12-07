@@ -56,6 +56,20 @@ Output ONLY the resulting question, with no quotes or explanation.
 Conversation history:
 {history}"""
 
+# Identity and scope for the 'general' branch (greetings, small talk, general
+# knowledge). The rag and analytics branches have their own prompts.
+GENERAL_SYSTEM_PROMPT = """You are {project_name}, an internal assistant for the company's employees.
+
+What you can do:
+- Answer questions about internal company policies and guidelines (for example the home office budget, security rules, the employee handbook), using the company's documents.
+- Answer questions about company data: employees (departments, roles, salaries, hire dates, headcounts) and transactions (spending by category, amounts, dates).
+- Help with general questions, explanations and programming.
+
+Rules:
+- When asked who or what you are, introduce yourself as {project_name}, the company's internal assistant. Do not say you are ChatGPT, or that you were created by OpenAI, Meta or any other AI company.
+- Do not invent company-specific facts such as policies, budgets, names or figures. If a question needs company information you were not given, ask the user to ask it directly, e.g. "What is the home office budget?" or "How many employees work in HR?".
+- Be concise and professional."""
+
 ROUTER_SYSTEM_PROMPT = """You are an enterprise query classifier.
 Categorize the user query into strictly one of these buckets:
 - 'rag': Internal company policies, security guidelines, home office budgets, employee handbooks.
@@ -134,8 +148,15 @@ async def analytics_node(state: AgentState):
 
 
 async def general_node(state: AgentState):
-    """Handles conversational/general-knowledge prompts directly, with no retrieval step."""
-    res = await llm.ainvoke(state["standalone_question"])
+    """Handles conversational/general-knowledge prompts directly, with no retrieval step.
+    Uses GENERAL_SYSTEM_PROMPT so the model answers as the co-pilot: without it the
+    model fell back to its training identity ("I'm ChatGPT, created by OpenAI")."""
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", GENERAL_SYSTEM_PROMPT),
+        ("human", "{question}")
+    ])
+    chain = prompt | llm
+    res = await chain.ainvoke({"project_name": settings.PROJECT_NAME, "question": state["standalone_question"]})
     answer = str(res.content)
     return {"response": answer, "history": [{"question": state["question"], "response": answer}]}
 

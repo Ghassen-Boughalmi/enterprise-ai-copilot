@@ -84,3 +84,28 @@ async def test_contextualize_falls_back_to_original_question(monkeypatch, conten
     monkeypatch.setattr(orchestrator, "fast_llm", RunnableLambda(_FakeLLM(content, finish_reason)))
     out = await orchestrator.contextualize_node({"question": "Who works there?", "history": _HISTORY})
     assert out["standalone_question"] == expected
+
+
+# --- general_node identity ---
+
+@pytest.mark.asyncio
+async def test_general_node_sends_identity_system_prompt(monkeypatch):
+    """The general branch must give the model its co-pilot identity; without a system
+    prompt it introduced itself as "ChatGPT, created by OpenAI"."""
+    seen = []
+
+    def fake_llm(prompt_value):
+        seen.append(prompt_value.to_messages())
+        return AIMessage(content="Hello!")
+
+    monkeypatch.setattr(orchestrator, "llm", RunnableLambda(fake_llm))
+    monkeypatch.setattr(orchestrator.settings, "PROJECT_NAME", "Acme Co-Pilot")
+
+    out = await orchestrator.general_node({"question": "Who are you?", "standalone_question": "Who are you?"})
+
+    system, human = seen[0]
+    assert system.type == "system"
+    assert "You are Acme Co-Pilot" in system.content
+    assert "ChatGPT" in system.content  # the explicit "do not say you are ChatGPT" rule
+    assert human.content == "Who are you?"
+    assert out == {"response": "Hello!", "history": [{"question": "Who are you?", "response": "Hello!"}]}
