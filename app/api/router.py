@@ -4,7 +4,7 @@ Route handlers stay thin — all real logic lives in app.services and app.agents
 import logging
 
 from fastapi import APIRouter, HTTPException
-from app.services.rag import ingest_document, search_knowledge_base, generate_rag_response
+from app.services.rag import UnsafePathError, ingest_document, search_knowledge_base, generate_rag_response
 from app.agents import orchestrator
 from app.api.schemas import (
     IngestRequest, IngestResponse,
@@ -26,6 +26,9 @@ async def ingest_rag_document(payload: IngestRequest):
         return IngestResponse(status="success", file_path=payload.file_path, chunks_ingested=chunks_count)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except UnsafePathError as e:
+        # Rejected file_path (outside the data directory): the client's fault, not ours.
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged above
         logger.exception("Ingestion failed")
         raise HTTPException(status_code=500, detail=f"Ingestion failed: {e}")

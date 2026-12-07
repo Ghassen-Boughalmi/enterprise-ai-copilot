@@ -45,6 +45,32 @@ def chunk_id(source: str, index: int) -> str:
     document's chunks from overwriting another's in the shared collection."""
     return str(uuid.uuid5(_CHUNK_ID_NAMESPACE, f"{source}#{index}"))
 
+
+class UnsafePathError(ValueError):
+    """Raised when a requested document path is outside ALLOWED_DATA_DIR."""
+
+
+def resolve_ingest_path(file_path: str) -> str:
+    """Returns the real absolute path of `file_path` if it lies inside
+    ALLOWED_DATA_DIR, otherwise raises UnsafePathError (path traversal protection).
+
+    A plain `startswith` check is not enough: "C:\\app\\data_secret\\x" starts with
+    "C:\\app\\data" but is outside it. Instead we compare whole path components with
+    os.path.commonpath, after resolving "..", symlinks and (on Windows) letter case."""
+    full_path = os.path.realpath(file_path)
+    full_cmp = os.path.normcase(full_path)
+    allowed_cmp = os.path.normcase(os.path.realpath(ALLOWED_DATA_DIR))
+    try:
+        common = os.path.commonpath([full_cmp, allowed_cmp])
+    except ValueError:
+        # Raised on Windows when the paths are on different drives (e.g. D:\ vs C:\).
+        common = ""
+    if common != allowed_cmp or full_cmp == allowed_cmp:
+        # Don't echo the server's absolute directory back to the API caller.
+        raise UnsafePathError("file_path must point to a file inside the 'data' directory")
+    return full_path
+
+
 # Use local fast embeddings (runs on CPU without requiring an OpenAI API key)
 embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
 
@@ -86,11 +112,9 @@ async def init_qdrant_collection():
 async def ingest_document(file_path: str) -> int:
     """Loads a document, chunks it, generates embeddings, and uploads to Qdrant.
     file_path must resolve inside ALLOWED_DATA_DIR to prevent path traversal."""
-    full_path = os.path.abspath(file_path)
-    if not full_path.startswith(ALLOWED_DATA_DIR):
-        raise ValueError(f"file_path must be inside the '{ALLOWED_DATA_DIR}' directory")
+    full_path = resolve_ingest_path(file_path)
 
-    if not os.path.exists(full_path):
+    if not os.path.isfile(full_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
     # 1. Load Document
