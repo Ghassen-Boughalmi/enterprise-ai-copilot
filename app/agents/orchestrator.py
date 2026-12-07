@@ -30,6 +30,38 @@ class RouteDecision(BaseModel):
 _PRONOUN_HINTS = {"it", "that", "this", "they", "them", "he", "she", "his", "her", "their"}
 _AMBIGUOUS_WORD_THRESHOLD = 6
 
+# Rewrites follow-ups into standalone questions. It must leave everything else
+# untouched: an earlier version told the model to "include all necessary context",
+# so it also injected history into new topics and greetings (e.g. "What is Python?"
+# became a question about the home office budget, and greetings got routed to
+# analytics after a salary question).
+CONTEXTUALIZE_SYSTEM_PROMPT = """You decide whether the user's latest message depends on the conversation history, and if so, rewrite it so it can be understood on its own.
+
+Rewrite ONLY if the message cannot be understood without the history, because it:
+- refers back to something earlier ("it", "that", "there", "they", "the same", "the lowest"), or
+- is a fragment that continues the previous question ("And HR?", "What about Marketing?").
+When rewriting, add only the specific detail being referred to, nothing more.
+
+Otherwise return the message EXACTLY as written, word for word. This includes greetings, thanks, small talk, questions about you, and any new question on a different topic. Never add facts, numbers or topics from the history to a message that did not refer to them.
+
+Examples (history: "Which department has the highest average salary?" / "Engineering, at $115,000."):
+- "And HR?" -> What is the average salary in the HR department?
+- "Who works there?" -> Who works in the Engineering department?
+- "Hi! Who are you?" -> Hi! Who are you?
+- "What is Python?" -> What is Python?
+- "What is the password policy?" -> What is the password policy?
+
+Output ONLY the resulting question, with no quotes or explanation.
+
+Conversation history:
+{history}"""
+
+ROUTER_SYSTEM_PROMPT = """You are an enterprise query classifier.
+Categorize the user query into strictly one of these buckets:
+- 'rag': Internal company policies, security guidelines, home office budgets, employee handbooks.
+- 'analytics': Questions answered from the company database: employee records (who works where, names, roles, departments, salaries, hire dates, headcounts) and transactions (spending, amounts, categories), plus any numbers, reports or statistics about them.
+- 'general': Greetings, chit-chat, questions about the assistant itself, programming questions, general knowledge."""
+
 
 def _format_history(history: list, max_turns: int = 3) -> str:
     """Formats the last N turns of conversation into a plain-text block for prompt context."""
@@ -60,10 +92,7 @@ async def contextualize_node(state: AgentState):
         return {"standalone_question": question}
 
     prompt = ChatPromptTemplate.from_messages([
-        ("system", """Given the conversation history and a follow-up question, rewrite the follow-up into a standalone question that includes all necessary context. If the follow-up is already standalone, return it unchanged. Output ONLY the rewritten question, nothing else.
-
-Conversation history:
-{history}"""),
+        ("system", CONTEXTUALIZE_SYSTEM_PROMPT),
         ("human", "{question}")
     ])
     chain = prompt | fast_llm
@@ -82,11 +111,7 @@ async def router_node(state: AgentState):
     3-way classification doesn't need full reasoning capability."""
     classifier_llm = fast_llm.with_structured_output(RouteDecision)
     prompt = ChatPromptTemplate.from_messages([
-        ("system", """You are an enterprise query classifier.
-Categorize the user query into strictly one of these buckets:
-- 'rag': Internal company policies, security guidelines, home office budgets, employee handbooks.
-- 'analytics': Financial numbers, database reports, metrics, SQL data, user statistics.
-- 'general': Greetings, chit-chat, programming questions, general knowledge."""),
+        ("system", ROUTER_SYSTEM_PROMPT),
         ("human", "{question}")
     ])
     chain = prompt | classifier_llm
