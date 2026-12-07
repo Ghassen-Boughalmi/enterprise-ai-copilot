@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     QDRANT_PORT: int
 
     GROQ_API_KEY: str
+    # Groq retires models over time; when a model disappears (404 model_not_found),
+    # change these in .env instead of the code. List current models with:
+    #   python -c "from groq import Groq; print([m.id for m in Groq().models.list().data])"
+    LLM_MODEL: str = "openai/gpt-oss-120b"       # answers and summaries
+    FAST_LLM_MODEL: str = "openai/gpt-oss-20b"   # routing, question rewriting, SQL generation
 
     ANALYTICS_DB_USER: str = "readonly_ai"
     ANALYTICS_DB_PASSWORD: str
