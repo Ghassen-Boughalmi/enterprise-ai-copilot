@@ -2,6 +2,8 @@
 Kept separate from router.py so route handlers stay focused on behavior,
 not data shape definitions."""
 
+from uuid import UUID
+
 from pydantic import BaseModel, Field
 
 
@@ -38,7 +40,14 @@ class GenerateResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
-    thread_id: str = Field(default="default", description="Conversation thread identifier for memory")
+    thread_id: UUID | None = Field(
+        default=None,
+        description=(
+            "Conversation to continue. Omit it to start a new conversation: the server "
+            "generates a random ID and returns it in the response. Threads are private "
+            "to the API key's user, so another user cannot continue them."
+        ),
+    )
 
 
 class ChatResponse(BaseModel):

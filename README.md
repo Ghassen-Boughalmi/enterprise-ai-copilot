@@ -107,6 +107,9 @@ QDRANT_PORT=6333
 # LLM
 GROQ_API_KEY=your_groq_api_key_here
 
+# API authentication (see step 5)
+API_KEYS=
+
 # Observability (optional)
 LANGCHAIN_TRACING_V2=true
 LANGCHAIN_API_KEY=your_langsmith_key_here
@@ -127,12 +130,26 @@ python -m scripts.seed_db
 python -m scripts.create_readonly_role
 ```
 
-### 5. Run the app
+### 5. Create API keys
+Every `/rag/*` endpoint requires an `X-API-Key` header. Create an admin key (can
+ingest documents) and a normal user key:
+```powershell
+python -m scripts.create_api_key alice admin
+python -m scripts.create_api_key bob user
+```
+Each command prints the key (shown once, so save it) and an entry such as
+`alice:admin:3f2a…`. Put the entries, comma-separated, into `API_KEYS` in `.env`:
+```env
+API_KEYS=alice:admin:3f2a...,bob:user:9c41...
+```
+Only the SHA-256 hashes are stored, so a leaked `.env` does not reveal usable keys.
+
+### 6. Run the app
 ```powershell
 python -m app.main
 ```
 The API will be live at `http://localhost:8000`, with interactive docs at
-`http://localhost:8000/docs`.
+`http://localhost:8000/docs` (click **Authorize** and paste your key).
 
 ---
 
@@ -141,33 +158,45 @@ The API will be live at `http://localhost:8000`, with interactive docs at
 docker compose up -d
 pytest tests/ -v
 ```
-- `tests/test_analytics.py` and `tests/test_orchestrator.py` — pure-function tests, no Docker needed
+- `tests/test_analytics.py`, `tests/test_orchestrator.py`, `tests/test_rag.py` and
+  `tests/test_security.py` — unit tests with in-memory fakes, no Docker needed
 - `tests/test_router.py` — full API integration tests, requires Docker running and a valid `.env`
 
 ---
 
 ## 📡 API Endpoints
 
-| Method | Endpoint         | Description                                              |
-|--------|------------------|------------------------------------------------------------|
-| GET    | `/health`        | Checks Postgres, Redis, Qdrant connectivity                |
-| POST   | `/rag/ingest`    | Chunks and embeds a document into Qdrant                   |
-| POST   | `/rag/search`    | Semantic search over ingested documents                    |
-| POST   | `/rag/generate`  | RAG: retrieve + generate a direct answer (no agent routing)|
-| POST   | `/rag/chat`      | Full multi-agent pipeline with memory (`thread_id`)         |
+| Method | Endpoint         | Auth       | Description                                              |
+|--------|------------------|------------|------------------------------------------------------------|
+| GET    | `/health`        | none       | Checks Postgres, Redis, Qdrant connectivity                |
+| POST   | `/rag/ingest`    | admin key  | Chunks and embeds a document into Qdrant                   |
+| POST   | `/rag/search`    | any key    | Semantic search over ingested documents                    |
+| POST   | `/rag/generate`  | any key    | RAG: retrieve + generate a direct answer (no agent routing)|
+| POST   | `/rag/chat`      | any key    | Full multi-agent pipeline with private per-user memory     |
 
-**Example — `/rag/chat`:**
-```json
-POST /rag/chat
-{
-  "message": "What is the home office hardware budget?",
-  "thread_id": "user-123"
-}
+Missing or unknown key → `401`; a user key on an admin endpoint → `403`.
+
+**Example — start a conversation with `/rag/chat`:**
+```powershell
+curl.exe -X POST http://localhost:8000/rag/chat `
+  -H "X-API-Key: <your key>" -H "Content-Type: application/json" `
+  -d '{\"message\": \"What is the home office hardware budget?\"}'
 ```
+The response contains a server-generated `thread_id` (a UUID). Send it back with the
+next message to continue the same conversation:
+```json
+{ "message": "And what about monitors?", "thread_id": "8b0f6c2e-5d1e-4f43-9a52-1c3e7d9f0a11" }
+```
+Threads are private: memory is stored per user (`<user_id>:<thread_id>`), so another
+user sending the same `thread_id` gets a separate, empty conversation.
 
 ---
 
 ## 🔒 Security Notes
+- All `/rag/*` endpoints require an API key (`X-API-Key` header). Only SHA-256 hashes of
+  keys are stored; document ingestion is restricted to `admin` keys.
+- Conversation memory is scoped per user, and thread IDs are random UUIDs, so users
+  cannot read or continue each other's conversations.
 - The analytics engine (Text-to-SQL) connects to Postgres using a dedicated **read-only**
   role (`readonly_ai`) — it cannot `INSERT`/`UPDATE`/`DELETE`/`DROP` under any circumstances,
   enforced at the database level.

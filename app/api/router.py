@@ -2,8 +2,10 @@
 Route handlers stay thin — all real logic lives in app.services and app.agents."""
 
 import logging
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
+from app.core.security import AdminUser, CurrentUser, Principal
 from app.services.rag import UnsafePathError, ingest_document, search_knowledge_base, generate_rag_response
 from app.agents import orchestrator
 from app.api.schemas import (
@@ -18,9 +20,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/rag", tags=["RAG"])
 
 
+def memory_thread_key(user: Principal, thread_id: UUID) -> str:
+    """Key under which LangGraph stores a conversation in Redis. Prefixing it with
+    the user's ID keeps threads private: another user sending the same thread_id
+    gets a different key, so they can never read or extend someone else's history."""
+    return f"{user.user_id}:{thread_id}"
+
+
 @router.post("/ingest", response_model=IngestResponse)
-async def ingest_rag_document(payload: IngestRequest):
-    """Chunks a document and upserts its embeddings into the Qdrant collection."""
+async def ingest_rag_document(payload: IngestRequest, _admin: AdminUser):
+    """Chunks a document and upserts its embeddings into the Qdrant collection.
+    Admin only: it changes the knowledge base every user's answers come from."""
     try:
         chunks_count = await ingest_document(payload.file_path)
         return IngestResponse(status="success", file_path=payload.file_path, chunks_ingested=chunks_count)
@@ -35,7 +45,7 @@ async def ingest_rag_document(payload: IngestRequest):
 
 
 @router.post("/search", response_model=SearchResponse)
-async def search_rag(payload: SearchRequest):
+async def search_rag(payload: SearchRequest, _user: CurrentUser):
     """Returns the top-N semantically similar document chunks for a query, with no LLM step."""
     try:
         raw_results = await search_knowledge_base(payload.query, payload.limit)
@@ -47,7 +57,7 @@ async def search_rag(payload: SearchRequest):
 
 
 @router.post("/generate", response_model=GenerateResponse)
-async def generate_rag(payload: SearchRequest):
+async def generate_rag(payload: SearchRequest, _user: CurrentUser):
     """Direct RAG: retrieve context + generate an answer, bypassing the agent router.
     Useful for testing retrieval quality in isolation from routing/memory."""
     try:
@@ -59,15 +69,17 @@ async def generate_rag(payload: SearchRequest):
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat_with_copilot(payload: ChatRequest):
+async def chat_with_copilot(payload: ChatRequest, user: CurrentUser):
     """Main entry point: runs the full LangGraph pipeline (contextualize → route →
-    rag/analytics/general) with Redis-backed memory scoped to thread_id."""
+    rag/analytics/general) with Redis-backed memory scoped to the caller and thread_id.
+    Without a thread_id a new conversation is started under a fresh random ID."""
     if orchestrator.agent_app is None:
         raise HTTPException(status_code=503, detail="Agent not yet initialized. Try again shortly.")
+    thread_id = payload.thread_id or uuid4()
     try:
-        config = {"configurable": {"thread_id": payload.thread_id}}
+        config = {"configurable": {"thread_id": memory_thread_key(user, thread_id)}}
         result = await orchestrator.agent_app.ainvoke({"question": payload.message}, config=config)
-        return ChatResponse(query=payload.message, response=result["response"], thread_id=payload.thread_id)
+        return ChatResponse(query=payload.message, response=result["response"], thread_id=str(thread_id))
     except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged above
         logger.exception("Chat pipeline failed")
         raise HTTPException(status_code=500, detail=str(e))
