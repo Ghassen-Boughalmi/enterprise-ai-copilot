@@ -82,10 +82,13 @@ llm = ChatGroq(model=settings.LLM_MODEL, temperature=0, api_key=SecretStr(settin
 # reasoning tokens count against max_tokens. At the default effort they used up to
 # the full 300-token budget, leaving the visible answer cut off or empty (which then
 # crashed the router). "low" averaged ~60 tokens with the same routing accuracy.
+# max_tokens is only a ceiling against runaway generations (you pay for tokens used,
+# not for the limit). 300 was still occasionally hit when the model went in circles
+# while reasoning about a follow-up rewrite, so it allows 1000.
 fast_llm = ChatGroq(
     model=settings.FAST_LLM_MODEL,
     temperature=0,
-    max_tokens=300,
+    max_tokens=1000,
     reasoning_effort="low",
     api_key=SecretStr(settings.GROQ_API_KEY),
 )
