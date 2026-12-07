@@ -1,5 +1,9 @@
-from app.agents.orchestrator import route_intent, _format_history
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
 
+from app.agents import orchestrator
+from app.agents.orchestrator import _format_history, route_intent
 
 # --- route_intent ---
 
@@ -50,3 +54,33 @@ def test_format_history_preserves_order():
     ]
     result = _format_history(history, max_turns=3)
     assert result.index("first") < result.index("second")
+
+# --- contextualize_node fallback ---
+
+class _FakeLLM:
+    """Stands in for fast_llm: returns a fixed reply with a given finish_reason."""
+
+    def __init__(self, content, finish_reason="stop"):
+        self.reply = AIMessage(content=content, response_metadata={"finish_reason": finish_reason})
+
+    def __call__(self, _prompt_value):
+        return self.reply
+
+
+_HISTORY = [{"question": "Highest average salary?", "response": "Engineering."}]
+
+
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "expected"),
+    [
+        ("Who works in the Engineering department?", "stop", "Who works in the Engineering department?"),
+        ("", "stop", "Who works there?"),                         # empty rewrite -> original
+        ("   ", "stop", "Who works there?"),                      # blank rewrite -> original
+        ("Who works in the Engin", "length", "Who works there?"),  # cut off -> original
+    ],
+)
+@pytest.mark.asyncio
+async def test_contextualize_falls_back_to_original_question(monkeypatch, content, finish_reason, expected):
+    monkeypatch.setattr(orchestrator, "fast_llm", RunnableLambda(_FakeLLM(content, finish_reason)))
+    out = await orchestrator.contextualize_node({"question": "Who works there?", "history": _HISTORY})
+    assert out["standalone_question"] == expected

@@ -75,13 +75,18 @@ def resolve_ingest_path(file_path: str) -> str:
 embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
 
 # Full-quality LLM for generation (answers, summaries — needs real reasoning)
-llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0, api_key=SecretStr(settings.GROQ_API_KEY))
+llm = ChatGroq(model=settings.LLM_MODEL, temperature=0, api_key=SecretStr(settings.GROQ_API_KEY))
 
 # Cheaper/faster LLM for lightweight tasks (classification, rewriting, SQL generation)
+# reasoning_effort="low": gpt-oss models "think" before answering, and those hidden
+# reasoning tokens count against max_tokens. At the default effort they used up to
+# the full 300-token budget, leaving the visible answer cut off or empty (which then
+# crashed the router). "low" averaged ~60 tokens with the same routing accuracy.
 fast_llm = ChatGroq(
-    model="llama-3.1-8b-instant",
+    model=settings.FAST_LLM_MODEL,
     temperature=0,
     max_tokens=300,
+    reasoning_effort="low",
     api_key=SecretStr(settings.GROQ_API_KEY),
 )
 

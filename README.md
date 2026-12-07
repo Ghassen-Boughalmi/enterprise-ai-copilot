@@ -40,7 +40,8 @@ and full observability.
 **Tech Stack**
 - **API Framework:** FastAPI, Uvicorn (async lifespan)
 - **Agent Framework:** LangGraph + LangChain Core
-- **LLM Provider:** Groq (`llama-3.3-70b-versatile`, free tier)
+- **LLM Provider:** Groq, free tier (`openai/gpt-oss-120b` for answers, `openai/gpt-oss-20b`
+  for routing/rewriting/SQL; configurable via `LLM_MODEL` / `FAST_LLM_MODEL`)
 - **Vector Database:** Qdrant (RAG semantic search)
 - **Relational Database:** PostgreSQL (async via `asyncpg`) — separate admin and read-only roles
 - **Memory / Checkpointing:** Redis Stack (`AsyncRedisSaver`, RediSearch-backed)
@@ -106,6 +107,10 @@ QDRANT_PORT=6333
 
 # LLM
 GROQ_API_KEY=your_groq_api_key_here
+# Optional (defaults shown). If Groq retires a model you'll get "404 model_not_found":
+# pick a current one from https://console.groq.com/docs/models and set it here.
+LLM_MODEL=openai/gpt-oss-120b
+FAST_LLM_MODEL=openai/gpt-oss-20b
 
 # API authentication (see step 5)
 API_KEYS=

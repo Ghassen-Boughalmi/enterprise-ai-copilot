@@ -68,7 +68,12 @@ Conversation history:
     ])
     chain = prompt | fast_llm
     result = await chain.ainvoke({"history": _format_history(history), "question": question})
-    return {"standalone_question": str(result.content).strip()}
+    rewritten = str(result.content).strip()
+    # Safety net: an empty or truncated rewrite (model hit max_tokens) would send a
+    # blank or half question to the router. The original question is always safer.
+    if not rewritten or result.response_metadata.get("finish_reason") == "length":
+        return {"standalone_question": question}
+    return {"standalone_question": rewritten}
 
 
 async def router_node(state: AgentState):
