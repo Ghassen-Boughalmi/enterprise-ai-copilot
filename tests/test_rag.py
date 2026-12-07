@@ -1,17 +1,28 @@
 """Tests for RAG ingestion and answer caching:
 - chunk IDs must be unique per document so that ingesting one file never
   overwrites another file's chunks in Qdrant;
-- cached answers must not be served after the documents change.
+- cached answers must not be served after the documents change;
+- only files inside the data directory may be ingested (path traversal).
 Uses in-memory fakes for Qdrant, Redis, embeddings and the LLM, so no Docker is needed."""
 
+import sys
 import uuid
 
 import pytest
+from fastapi import HTTPException
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 
+from app.api import router as api_router
+from app.api.schemas import IngestRequest
 from app.services import rag
-from app.services.rag import _rag_cache_key, chunk_id, normalize_source
+from app.services.rag import (
+    UnsafePathError,
+    _rag_cache_key,
+    chunk_id,
+    normalize_source,
+    resolve_ingest_path,
+)
 
 # --- chunk_id / normalize_source ---
 
@@ -208,3 +219,78 @@ async def test_works_without_redis(cache_env, monkeypatch):
 
     assert await rag.generate_rag_response("What is the budget?") == "Budget is 500."
     await rag.ingest_document("data/policy.md")  # must not fail with no Redis
+
+
+# --- Path traversal protection ---
+
+def test_accepts_file_inside_data_dir(fake_env):
+    data_dir, _ = fake_env
+    (data_dir / "a.md").write_text("x", encoding="utf-8")
+    assert resolve_ingest_path("data/a.md") == str((data_dir / "a.md").resolve())
+
+
+def test_accepts_file_in_subfolder(fake_env):
+    data_dir, _ = fake_env
+    (data_dir / "hr").mkdir()
+    assert resolve_ingest_path("data/hr/a.md").endswith("a.md")
+
+
+def test_rejects_sibling_folder_with_same_prefix(fake_env):
+    # The original bug: "data_secret" starts with "data", so startswith() let it through.
+    data_dir, _ = fake_env
+    (data_dir.parent / "data_secret").mkdir()
+    with pytest.raises(UnsafePathError):
+        resolve_ingest_path("data_secret/passwords.md")
+
+
+@pytest.mark.parametrize("path", ["../outside.md", "data/../../outside.md", "data/../.env"])
+def test_rejects_dot_dot_traversal(fake_env, path):
+    with pytest.raises(UnsafePathError):
+        resolve_ingest_path(path)
+
+
+def test_rejects_absolute_path_elsewhere(fake_env, tmp_path):
+    with pytest.raises(UnsafePathError):
+        resolve_ingest_path(str(tmp_path / "elsewhere.md"))
+
+
+def test_rejects_data_dir_itself(fake_env):
+    with pytest.raises(UnsafePathError):
+        resolve_ingest_path("data")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows paths are case-insensitive")
+def test_accepts_different_letter_case_on_windows(fake_env):
+    assert resolve_ingest_path("DATA/a.md").lower().endswith("a.md")
+
+
+def test_error_message_does_not_leak_server_path(fake_env, tmp_path):
+    with pytest.raises(UnsafePathError) as exc:
+        resolve_ingest_path("../outside.md")
+    assert str(tmp_path) not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_refuses_unsafe_path(fake_env):
+    data_dir, fake = fake_env
+    secret = data_dir.parent / "data_secret"
+    secret.mkdir()
+    (secret / "passwords.md").write_text("hunter2", encoding="utf-8")
+
+    with pytest.raises(UnsafePathError):
+        await rag.ingest_document("data_secret/passwords.md")
+    assert fake.points == {}
+
+
+@pytest.mark.asyncio
+async def test_ingest_route_returns_400_for_unsafe_path(fake_env):
+    with pytest.raises(HTTPException) as exc:
+        await api_router.ingest_rag_document(IngestRequest(file_path="../outside.md"))
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_ingest_route_returns_404_for_missing_file(fake_env):
+    with pytest.raises(HTTPException) as exc:
+        await api_router.ingest_rag_document(IngestRequest(file_path="data/missing.md"))
+    assert exc.value.status_code == 404
