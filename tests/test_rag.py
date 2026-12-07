@@ -1,13 +1,17 @@
-"""Tests for RAG ingestion: chunk IDs must be unique per document so that
-ingesting one file never overwrites another file's chunks in Qdrant.
-Uses an in-memory fake Qdrant client and fake embeddings, so no Docker is needed."""
+"""Tests for RAG ingestion and answer caching:
+- chunk IDs must be unique per document so that ingesting one file never
+  overwrites another file's chunks in Qdrant;
+- cached answers must not be served after the documents change.
+Uses in-memory fakes for Qdrant, Redis, embeddings and the LLM, so no Docker is needed."""
 
 import uuid
 
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
 
 from app.services import rag
-from app.services.rag import chunk_id, normalize_source
+from app.services.rag import _rag_cache_key, chunk_id, normalize_source
 
 # --- chunk_id / normalize_source ---
 
@@ -115,3 +119,92 @@ async def test_same_file_different_path_spelling_is_one_document(fake_env):
 
     assert n1 == n2
     assert len(fake.points) == n1
+
+
+# --- RAG answer cache ---
+
+def test_cache_key_ignores_case_and_whitespace():
+    assert _rag_cache_key("  Budget? ", "1") == _rag_cache_key("budget?", "1")
+
+
+def test_cache_key_changes_with_version():
+    assert _rag_cache_key("budget?", "1") != _rag_cache_key("budget?", "2")
+
+
+class FakeRedis:
+    """Minimal async Redis stand-in: get / set / incr on an in-memory dict."""
+
+    def __init__(self):
+        self.store = {}
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+
+    async def incr(self, key):
+        self.store[key] = str(int(self.store.get(key, "0")) + 1)
+        return int(self.store[key])
+
+
+@pytest.fixture
+def cache_env(fake_env, monkeypatch):
+    """Fake Redis + a fake LLM that answers with the retrieved context and counts
+    its calls, so a test can tell a cached answer from a freshly generated one."""
+    data_dir, _ = fake_env
+    redis = FakeRedis()
+    monkeypatch.setattr(rag.db_pools, "redis_client", redis)
+
+    async def fake_search(query, limit=3):
+        text = (data_dir / "policy.md").read_text(encoding="utf-8")
+        return [{"score": 1.0, "content": text, "source": "data/policy.md"}]
+
+    monkeypatch.setattr(rag, "search_knowledge_base", fake_search)
+
+    calls = []
+
+    def fake_llm(prompt_value):
+        calls.append(prompt_value)
+        # The system message holds the retrieved context; echo the document text.
+        return AIMessage(content=prompt_value.to_messages()[0].content.split("Context:")[1].strip())
+
+    monkeypatch.setattr(rag, "llm", RunnableLambda(fake_llm))
+    return data_dir, calls
+
+
+@pytest.mark.asyncio
+async def test_repeated_question_is_served_from_cache(cache_env):
+    data_dir, calls = cache_env
+    (data_dir / "policy.md").write_text("Budget is 500.", encoding="utf-8")
+
+    first = await rag.generate_rag_response("What is the budget?")
+    second = await rag.generate_rag_response("what is the budget?  ")
+
+    assert first == second == "Budget is 500."
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_ingest_invalidates_cached_answers(cache_env):
+    data_dir, calls = cache_env
+    doc = data_dir / "policy.md"
+    doc.write_text("Budget is 500.", encoding="utf-8")
+    await rag.ingest_document("data/policy.md")
+    assert await rag.generate_rag_response("What is the budget?") == "Budget is 500."
+
+    doc.write_text("Budget is 900.", encoding="utf-8")
+    await rag.ingest_document("data/policy.md")
+
+    assert await rag.generate_rag_response("What is the budget?") == "Budget is 900."
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_works_without_redis(cache_env, monkeypatch):
+    data_dir, _ = cache_env
+    monkeypatch.setattr(rag.db_pools, "redis_client", None)
+    (data_dir / "policy.md").write_text("Budget is 500.", encoding="utf-8")
+
+    assert await rag.generate_rag_response("What is the budget?") == "Budget is 500."
+    await rag.ingest_document("data/policy.md")  # must not fail with no Redis
