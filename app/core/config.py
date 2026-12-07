@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     ANALYTICS_DB_USER: str = "readonly_ai"
     ANALYTICS_DB_PASSWORD: str
 
+    # API authentication: comma-separated "user_id:role:sha256_of_key" entries.
+    # Empty means no key is valid (every protected endpoint returns 401).
+    # See app/core/security.py and scripts/create_api_key.py.
+    API_KEYS: str = ""
+
     LANGCHAIN_TRACING_V2: bool = False
     LANGCHAIN_API_KEY: str = ""
     LANGCHAIN_PROJECT: str = "enterprise-ai-copilot"

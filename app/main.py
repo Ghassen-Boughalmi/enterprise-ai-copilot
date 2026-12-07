@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from app.core.config import settings
 from app.core.db import init_db_pools, close_db_pools, db_pools
+from app.core.security import validate_api_key_config
 from app.services.rag import init_qdrant_collection
 from app.agents import orchestrator
 from app.api.router import router as rag_router
@@ -15,6 +16,7 @@ async def lifespan(app: FastAPI):
     """Runs once on startup (before the first request) and once on shutdown.
     Order matters: DB pools must exist before init_qdrant_collection or
     init_agent_app touch them."""
+    validate_api_key_config()  # fail fast on a malformed API_KEYS before opening connections
     await init_db_pools()
     await init_qdrant_collection()
     await orchestrator.init_agent_app()

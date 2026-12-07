@@ -15,6 +15,7 @@ from langchain_core.runnables import RunnableLambda
 
 from app.api import router as api_router
 from app.api.schemas import IngestRequest
+from app.core.security import Principal
 from app.services import rag
 from app.services.rag import (
     UnsafePathError,
@@ -223,6 +224,9 @@ async def test_works_without_redis(cache_env, monkeypatch):
 
 # --- Path traversal protection ---
 
+_ADMIN = Principal(user_id="root", role="admin")
+
+
 def test_accepts_file_inside_data_dir(fake_env):
     data_dir, _ = fake_env
     (data_dir / "a.md").write_text("x", encoding="utf-8")
@@ -285,12 +289,12 @@ async def test_ingest_document_refuses_unsafe_path(fake_env):
 @pytest.mark.asyncio
 async def test_ingest_route_returns_400_for_unsafe_path(fake_env):
     with pytest.raises(HTTPException) as exc:
-        await api_router.ingest_rag_document(IngestRequest(file_path="../outside.md"))
+        await api_router.ingest_rag_document(IngestRequest(file_path="../outside.md"), _ADMIN)
     assert exc.value.status_code == 400
 
 
 @pytest.mark.asyncio
 async def test_ingest_route_returns_404_for_missing_file(fake_env):
     with pytest.raises(HTTPException) as exc:
-        await api_router.ingest_rag_document(IngestRequest(file_path="data/missing.md"))
+        await api_router.ingest_rag_document(IngestRequest(file_path="data/missing.md"), _ADMIN)
     assert exc.value.status_code == 404
