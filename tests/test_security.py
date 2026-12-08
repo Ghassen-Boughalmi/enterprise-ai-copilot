@@ -187,3 +187,25 @@ def test_startup_validation_fails_on_bad_config(monkeypatch):
     monkeypatch.setattr(settings, "API_KEYS", "alice:user:not-a-hash")
     with pytest.raises(ValueError):
         security.validate_api_key_config()
+
+
+# --- Internal errors are not leaked to clients ---
+
+class FailingAgent:
+    async def ainvoke(self, state, config):
+        raise RuntimeError("Error code: 404 - model `secret-model` does not exist (asyncpg password=hunter2)")
+
+
+def test_internal_error_is_generic_with_reference(client, monkeypatch, caplog):
+    monkeypatch.setattr(orchestrator, "agent_app", FailingAgent())
+
+    response = client.post("/rag/chat", json={"message": "hi"}, headers={"X-API-Key": ALICE_KEY})
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "secret-model" not in detail and "hunter2" not in detail
+    assert "Chat failed due to an internal error" in detail
+    reference = detail.split("reference: ")[1].rstrip(")")
+    # The full error is still in the server log, tagged with the same reference.
+    assert any(reference in r.getMessage() and r.exc_info for r in caplog.records)
+    assert "secret-model" in caplog.text
