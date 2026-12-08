@@ -1,50 +1,120 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
+"""Application settings, loaded from environment variables and `.env`.
+
+Typical usage example:
+
+  from app.core import config
+
+  settings = config.get_settings()
+  print(settings.project_name)
+
+Field names are matched case-insensitively, so the `.env` file keeps the
+conventional upper-case names (for example `POSTGRES_USER=...`).
+"""
+
+import functools
+
+import pydantic_settings
 
 
-class Settings(BaseSettings):
-    PROJECT_NAME: str = "Enterprise AI Co-Pilot"
-    DEBUG: bool = True
+class Settings(pydantic_settings.BaseSettings):
+    """Runtime configuration for the API, the databases and the LLM provider.
 
-    POSTGRES_USER: str
-    POSTGRES_PASSWORD: str
-    POSTGRES_SERVER: str
-    POSTGRES_PORT: int
-    POSTGRES_DB: str
+    Attributes:
+        project_name: Display name, also used as the assistant's identity.
+        debug: Reserved for development-only behaviour.
+        postgres_user: Admin (read-write) Postgres user.
+        postgres_password: Password of `postgres_user`.
+        postgres_server: Postgres host name.
+        postgres_port: Postgres port.
+        postgres_db: Database name.
+        redis_host: Redis host name.
+        redis_port: Redis port.
+        qdrant_host: Qdrant host name.
+        qdrant_port: Qdrant port.
+        groq_api_key: API key for the Groq LLM service.
+        llm_model: Groq model for answers and summaries.
+        fast_llm_model: Groq model for routing, rewriting and SQL generation.
+        analytics_db_user: Read-only Postgres user for Text-to-SQL queries.
+        analytics_db_password: Password of `analytics_db_user`.
+        api_keys: Comma-separated `user_id:role:sha256_of_key` entries; empty
+          means no key is valid. See `app.core.security`.
+        langchain_tracing_v2: Whether LangSmith tracing is enabled.
+        langchain_api_key: LangSmith API key.
+        langchain_project: LangSmith project name.
+    """
 
-    REDIS_HOST: str
-    REDIS_PORT: int
+    model_config = pydantic_settings.SettingsConfigDict(env_file=".env")
 
-    QDRANT_HOST: str
-    QDRANT_PORT: int
+    project_name: str = "Enterprise AI Co-Pilot"
+    debug: bool = True
 
-    GROQ_API_KEY: str
-    # Groq retires models over time; when a model disappears (404 model_not_found),
-    # change these in .env instead of the code. List current models with:
-    #   python -c "from groq import Groq; print([m.id for m in Groq().models.list().data])"
-    LLM_MODEL: str = "openai/gpt-oss-120b"       # answers and summaries
-    FAST_LLM_MODEL: str = "openai/gpt-oss-20b"   # routing, question rewriting, SQL generation
+    postgres_user: str
+    postgres_password: str
+    postgres_server: str
+    postgres_port: int
+    postgres_db: str
 
-    ANALYTICS_DB_USER: str = "readonly_ai"
-    ANALYTICS_DB_PASSWORD: str
+    redis_host: str
+    redis_port: int
 
-    # API authentication: comma-separated "user_id:role:sha256_of_key" entries.
-    # Empty means no key is valid (every protected endpoint returns 401).
-    # See app/core/security.py and scripts/create_api_key.py.
-    API_KEYS: str = ""
+    qdrant_host: str
+    qdrant_port: int
 
-    LANGCHAIN_TRACING_V2: bool = False
-    LANGCHAIN_API_KEY: str = ""
-    LANGCHAIN_PROJECT: str = "enterprise-ai-copilot"
+    groq_api_key: str
+    # Groq retires models over time. When a model disappears (404
+    # model_not_found), change these in .env instead of the code.
+    llm_model: str = "openai/gpt-oss-120b"
+    fast_llm_model: str = "openai/gpt-oss-20b"
 
-    model_config = SettingsConfigDict(env_file=".env")
+    analytics_db_user: str = "readonly_ai"
+    analytics_db_password: str
+
+    api_keys: str = ""
+
+    langchain_tracing_v2: bool = False
+    langchain_api_key: str = ""
+    langchain_project: str = "enterprise-ai-copilot"
 
     @property
-    def ASYNC_DATABASE_URI(self) -> str:
-        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+    def database_uri(self) -> str:
+        """The Postgres connection URI for the admin (read-write) user."""
+        return _postgres_uri(
+            self.postgres_user,
+            self.postgres_password,
+            self.postgres_server,
+            self.postgres_port,
+            self.postgres_db,
+        )
 
     @property
-    def ANALYTICS_DATABASE_URI(self) -> str:
-        return f"postgresql://{self.ANALYTICS_DB_USER}:{self.ANALYTICS_DB_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+    def analytics_database_uri(self) -> str:
+        """The Postgres connection URI for the read-only analytics user."""
+        return _postgres_uri(
+            self.analytics_db_user,
+            self.analytics_db_password,
+            self.postgres_server,
+            self.postgres_port,
+            self.postgres_db,
+        )
 
 
-settings = Settings()  # type: ignore[call-arg]  # pydantic-settings loads required fields from .env at runtime
+def _postgres_uri(
+    user: str, password: str, host: str, port: int, database: str
+) -> str:
+    """Builds a `postgresql://` connection URI."""
+    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
+
+
+@functools.cache
+def get_settings() -> Settings:
+    """Returns the process-wide settings, loading them on first use.
+
+    Loading lazily (instead of at import time) means modules can be imported
+    without a complete `.env`, and tests can adjust the cached instance with
+    `monkeypatch.setattr(config.get_settings(), "field", value)`.
+
+    Raises:
+        pydantic.ValidationError: A required setting is missing or invalid.
+    """
+    # Required fields come from the environment, which mypy cannot see.
+    return Settings()  # type: ignore[call-arg]
