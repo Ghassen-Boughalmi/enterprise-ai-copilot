@@ -1,94 +1,172 @@
-"""API routes for RAG retrieval/generation and the multi-agent chat pipeline.
-Route handlers stay thin — all real logic lives in app.services and app.agents."""
+"""HTTP routes for document ingestion, search, RAG and the chat agent.
+
+Route handlers stay thin: the real logic lives in `app.services` and
+`app.agents`. Every route needs an API key (see `app.core.security`);
+ingestion needs an admin key.
+"""
 
 import logging
-from uuid import UUID, uuid4
+import uuid
 
-from fastapi import APIRouter, HTTPException
-from app.core.security import AdminUser, CurrentUser, Principal
-from app.services.rag import UnsafePathError, ingest_document, search_knowledge_base, generate_rag_response
+import fastapi
+from langchain_core import runnables
+
 from app.agents import orchestrator
-from app.api.schemas import (
-    IngestRequest, IngestResponse,
-    SearchRequest, SearchResponse, SearchResult,
-    GenerateResponse,
-    ChatRequest, ChatResponse,
-)
+from app.api import schemas
+from app.core import security
+from app.services import rag
 
-logger = logging.getLogger(__name__)
+_LOGGER = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/rag", tags=["RAG"])
+router = fastapi.APIRouter(prefix="/rag", tags=["RAG"])
 
 
-def internal_error(action: str) -> HTTPException:
-    """Builds the 500 response for an unexpected failure. Call it from inside an
-    `except` block: the full exception is logged with a short reference ID, while
-    the client only gets a generic message plus that ID. Raw exception text can
-    reveal internals (table/column names, LLM provider and model, file paths)."""
-    error_id = uuid4().hex[:8]
-    logger.exception("%s failed (error_id=%s)", action, error_id)
-    return HTTPException(
+def internal_error(action: str) -> fastapi.HTTPException:
+    """Builds the 500 response for an unexpected failure.
+
+    Call it from inside an `except` block: the full exception is logged with a
+    short reference ID, while the client only gets a generic message and that
+    ID. Raw exception text can reveal internals (table and column names, the
+    LLM provider and model, file paths).
+
+    Args:
+        action: What failed, e.g. "Chat"; starts the client message.
+
+    Returns:
+        The exception to raise.
+    """
+    error_id = uuid.uuid4().hex[:8]
+    _LOGGER.exception("%s failed (error_id=%s)", action, error_id)
+    return fastapi.HTTPException(
         status_code=500,
-        detail=f"{action} failed due to an internal error. Please try again. (reference: {error_id})",
+        detail=(
+            f"{action} failed due to an internal error. Please try again. "
+            f"(reference: {error_id})"
+        ),
     )
 
 
-def memory_thread_key(user: Principal, thread_id: UUID) -> str:
-    """Key under which LangGraph stores a conversation in Redis. Prefixing it with
-    the user's ID keeps threads private: another user sending the same thread_id
-    gets a different key, so they can never read or extend someone else's history."""
+def memory_thread_key(user: security.Principal, thread_id: uuid.UUID) -> str:
+    """Returns the key under which a conversation is stored in Redis.
+
+    Prefixing the user's ID keeps threads private: another user sending the
+    same thread_id gets a different key, so they can never read or extend
+    someone else's history.
+    """
     return f"{user.user_id}:{thread_id}"
 
 
-@router.post("/ingest", response_model=IngestResponse)
-async def ingest_rag_document(payload: IngestRequest, _admin: AdminUser):
-    """Chunks a document and upserts its embeddings into the Qdrant collection.
-    Admin only: it changes the knowledge base every user's answers come from."""
+@router.post(
+    "/ingest",
+    response_model=schemas.IngestResponse,
+    dependencies=[fastapi.Depends(security.require_admin)],
+)
+async def ingest_rag_document(
+    payload: schemas.IngestRequest,
+) -> schemas.IngestResponse:
+    """Chunks a document and stores its embeddings (admin only).
+
+    Admin only because it changes the knowledge base every user's answers
+    come from.
+
+    Raises:
+        fastapi.HTTPException: 400 for a path outside the data directory, 404
+          for a missing file, 500 for anything else.
+    """
     try:
-        chunks_count = await ingest_document(payload.file_path)
-        return IngestResponse(status="success", file_path=payload.file_path, chunks_ingested=chunks_count)
+        chunks_count = await rag.ingest_document(payload.file_path)
+    except rag.UnsafePathError as e:
+        raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
     except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except UnsafePathError as e:
-        # Rejected file_path (outside the data directory): the client's fault, not ours.
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        raise fastapi.HTTPException(status_code=404, detail=str(e)) from e
+    # API boundary: log the failure and return a generic 500.
+    except Exception as e:  # pylint: disable=broad-exception-caught
         raise internal_error("Ingestion") from e
+    return schemas.IngestResponse(
+        status="success",
+        file_path=payload.file_path,
+        chunks_ingested=chunks_count,
+    )
 
 
-@router.post("/search", response_model=SearchResponse)
-async def search_rag(payload: SearchRequest, _user: CurrentUser):
-    """Returns the top-N semantically similar document chunks for a query, with no LLM step."""
+@router.post(
+    "/search",
+    response_model=schemas.SearchResponse,
+    dependencies=[fastapi.Depends(security.get_current_user)],
+)
+async def search_rag(payload: schemas.SearchRequest) -> schemas.SearchResponse:
+    """Returns the document chunks most similar to a query, with no LLM step.
+
+    Raises:
+        fastapi.HTTPException: 500 if the search fails.
+    """
     try:
-        raw_results = await search_knowledge_base(payload.query, payload.limit)
-        results = [SearchResult(**r) for r in raw_results]
-        return SearchResponse(query=payload.query, results=results)
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        raw_results = await rag.search_knowledge_base(
+            payload.query, payload.limit
+        )
+    # API boundary: log the failure and return a generic 500.
+    except Exception as e:  # pylint: disable=broad-exception-caught
         raise internal_error("Search") from e
+    return schemas.SearchResponse(
+        query=payload.query,
+        results=[schemas.SearchResult(**result) for result in raw_results],
+    )
 
 
-@router.post("/generate", response_model=GenerateResponse)
-async def generate_rag(payload: SearchRequest, _user: CurrentUser):
-    """Direct RAG: retrieve context + generate an answer, bypassing the agent router.
-    Useful for testing retrieval quality in isolation from routing/memory."""
+@router.post(
+    "/generate",
+    response_model=schemas.GenerateResponse,
+    dependencies=[fastapi.Depends(security.get_current_user)],
+)
+async def generate_rag(
+    payload: schemas.SearchRequest,
+) -> schemas.GenerateResponse:
+    """Answers from the documents directly, bypassing the agent and memory.
+
+    Useful for testing retrieval quality in isolation from routing.
+
+    Raises:
+        fastapi.HTTPException: 500 if generation fails.
+    """
     try:
-        answer = await generate_rag_response(payload.query)
-        return GenerateResponse(query=payload.query, answer=answer)
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        answer = await rag.generate_rag_response(payload.query)
+    # API boundary: log the failure and return a generic 500.
+    except Exception as e:  # pylint: disable=broad-exception-caught
         raise internal_error("Generation") from e
+    return schemas.GenerateResponse(query=payload.query, answer=answer)
 
 
-@router.post("/chat", response_model=ChatResponse)
-async def chat_with_copilot(payload: ChatRequest, user: CurrentUser):
-    """Main entry point: runs the full LangGraph pipeline (contextualize → route →
-    rag/analytics/general) with Redis-backed memory scoped to the caller and thread_id.
-    Without a thread_id a new conversation is started under a fresh random ID."""
-    if orchestrator.agent_app is None:
-        raise HTTPException(status_code=503, detail="Agent not yet initialized. Try again shortly.")
-    thread_id = payload.thread_id or uuid4()
+@router.post("/chat", response_model=schemas.ChatResponse)
+async def chat_with_copilot(
+    payload: schemas.ChatRequest, user: security.CurrentUser
+) -> schemas.ChatResponse:
+    """Runs the full agent with memory private to the caller and thread.
+
+    Without a thread_id a new conversation starts under a fresh random ID.
+
+    Raises:
+        fastapi.HTTPException: 503 before the agent is initialized, 500 if
+          the agent fails.
+    """
+    agent_app = orchestrator.get_agent_app()
+    if agent_app is None:
+        raise fastapi.HTTPException(
+            status_code=503,
+            detail="Agent not yet initialized. Try again shortly.",
+        )
+    thread_id = payload.thread_id or uuid.uuid4()
+    config: runnables.RunnableConfig = {
+        "configurable": {"thread_id": memory_thread_key(user, thread_id)}
+    }
     try:
-        config = {"configurable": {"thread_id": memory_thread_key(user, thread_id)}}
-        result = await orchestrator.agent_app.ainvoke({"question": payload.message}, config=config)
-        return ChatResponse(query=payload.message, response=result["response"], thread_id=str(thread_id))
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        result = await agent_app.ainvoke(
+            {"question": payload.message}, config=config
+        )
+    # API boundary: log the failure and return a generic 500.
+    except Exception as e:  # pylint: disable=broad-exception-caught
         raise internal_error("Chat") from e
+    return schemas.ChatResponse(
+        query=payload.message,
+        response=result["response"],
+        thread_id=str(thread_id),
+    )

@@ -169,6 +169,23 @@ pytest tests/ -v
 
 ---
 
+## 🧹 Code Style
+
+The code follows the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html):
+module-only imports, Google-style docstrings (`Args:` / `Returns:` / `Raises:`),
+80-column lines, no mutable global state outside documented accessors, and
+no work at import time. All tool settings live in `pyproject.toml`.
+
+```powershell
+pip install -r requirements-dev.txt
+black app scripts tests          # format (80 columns)
+ruff check .                     # import order + docstring sections
+pylint app scripts tests         # the guide's required linter
+mypy app scripts                 # type checking
+```
+
+---
+
 ## 📡 API Endpoints
 
 | Method | Endpoint         | Auth       | Description                                              |

@@ -1,0 +1,88 @@
+# Tooling configuration, following the Google Python Style Guide:
+# https://google.github.io/styleguide/pyguide.html
+#
+#   black .                     # format (the guide recommends Black/Pyink)
+#   ruff check .                # import order + docstring sections
+#   pylint app scripts tests    # the guide's required linter
+#   mypy app scripts            # type checking
+
+[tool.black]
+line-length = 80
+target-version = ["py311"]
+
+[tool.ruff]
+line-length = 80
+target-version = "py311"
+extend-exclude = ["venv"]
+
+[tool.ruff.lint]
+# E/W/F: pycodestyle + pyflakes; I: import order; D: docstrings (Google
+# convention); B: bugbear; UP: modern syntax.
+select = ["E", "W", "F", "I", "D", "B", "UP"]
+ignore = [
+    "D105",  # Magic methods need no docstring.
+    "D107",  # __init__ is documented on the class (guide 3.8.4).
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Guide 3.8.2.1: test modules and test functions need no docstrings.
+"tests/*" = ["D100", "D101", "D102", "D103", "D104"]
+"**/__init__.py" = ["D104"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+# Guide 3.13: one import per line (typing/collections.abc excepted), sorted
+# lexicographically by full module path, ignoring case and import style.
+force-single-line = true
+force-sort-within-sections = true
+single-line-exclusions = ["typing", "collections.abc"]
+order-by-type = false
+case-sensitive = false
+known-first-party = ["app", "scripts", "tests"]
+
+[tool.pylint.main]
+ignore = ["venv"]
+load-plugins = ["pylint.extensions.docparams", "pylint.extensions.docstyle"]
+py-version = "3.11"
+
+[tool.pylint.format]
+max-line-length = 80
+indent-string = "    "
+# Guide 3.2: URLs and pylint directives may exceed the limit.
+ignore-long-lines = '(?x)(^\s*(\#\ )?<?https?://\S+>?$|^\s*\#\s*pylint:)'
+
+[tool.pylint.basic]
+# Guide 3.16.1: allowed single-character names.
+good-names = ["i", "j", "k", "e", "f", "_"]
+# Test functions follow test_<thing>_<state> and may be long.
+no-docstring-rgx = "^(_|test_)"
+# Guide 3.8.3: docstrings are mandatory for public API, non-trivial size or
+# non-obvious logic; as in Google's pylintrc, short functions are exempt.
+docstring-min-length = 12
+
+[tool.pylint.parameter_documentation]
+accept-no-param-doc = true
+accept-no-raise-doc = true
+accept-no-return-doc = true
+accept-no-yields-doc = true
+default-docstring-type = "google"
+
+[tool.pylint."messages control"]
+disable = [
+    # Pydantic models, dataclasses and test fakes legitimately have few methods.
+    "too-few-public-methods",
+    # Tests access protected members (allowed by guide 3.16.2) and use fixtures
+    # whose names match the test parameters.
+    "protected-access",
+    "redefined-outer-name",
+    # Black decides wrapping; these overlap with it.
+    "line-too-long",
+    # TODO comments are allowed (guide 3.12).
+    "fixme",
+]
+
+[tool.mypy]
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
