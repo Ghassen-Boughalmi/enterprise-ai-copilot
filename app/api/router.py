@@ -20,6 +20,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/rag", tags=["RAG"])
 
 
+def internal_error(action: str) -> HTTPException:
+    """Builds the 500 response for an unexpected failure. Call it from inside an
+    `except` block: the full exception is logged with a short reference ID, while
+    the client only gets a generic message plus that ID. Raw exception text can
+    reveal internals (table/column names, LLM provider and model, file paths)."""
+    error_id = uuid4().hex[:8]
+    logger.exception("%s failed (error_id=%s)", action, error_id)
+    return HTTPException(
+        status_code=500,
+        detail=f"{action} failed due to an internal error. Please try again. (reference: {error_id})",
+    )
+
+
 def memory_thread_key(user: Principal, thread_id: UUID) -> str:
     """Key under which LangGraph stores a conversation in Redis. Prefixing it with
     the user's ID keeps threads private: another user sending the same thread_id
@@ -39,9 +52,8 @@ async def ingest_rag_document(payload: IngestRequest, _admin: AdminUser):
     except UnsafePathError as e:
         # Rejected file_path (outside the data directory): the client's fault, not ours.
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged above
-        logger.exception("Ingestion failed")
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {e}")
+    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        raise internal_error("Ingestion") from e
 
 
 @router.post("/search", response_model=SearchResponse)
@@ -51,9 +63,8 @@ async def search_rag(payload: SearchRequest, _user: CurrentUser):
         raw_results = await search_knowledge_base(payload.query, payload.limit)
         results = [SearchResult(**r) for r in raw_results]
         return SearchResponse(query=payload.query, results=results)
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged above
-        logger.exception("Search failed")
-        raise HTTPException(status_code=500, detail=f"Search failed: {e}")
+    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        raise internal_error("Search") from e
 
 
 @router.post("/generate", response_model=GenerateResponse)
@@ -63,9 +74,8 @@ async def generate_rag(payload: SearchRequest, _user: CurrentUser):
     try:
         answer = await generate_rag_response(payload.query)
         return GenerateResponse(query=payload.query, answer=answer)
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged above
-        logger.exception("Generation failed")
-        raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        raise internal_error("Generation") from e
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -80,6 +90,5 @@ async def chat_with_copilot(payload: ChatRequest, user: CurrentUser):
         config = {"configurable": {"thread_id": memory_thread_key(user, thread_id)}}
         result = await orchestrator.agent_app.ainvoke({"question": payload.message}, config=config)
         return ChatResponse(query=payload.message, response=result["response"], thread_id=str(thread_id))
-    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged above
-        logger.exception("Chat pipeline failed")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:  # noqa: BLE001 — intentional catch-all at API boundary, logged in internal_error
+        raise internal_error("Chat") from e
