@@ -155,8 +155,13 @@ async def chat_with_copilot(
             detail="Agent not yet initialized. Try again shortly.",
         )
     thread_id = payload.thread_id or uuid.uuid4()
+    # The role comes from the authenticated key, not from the request body;
+    # the agent uses it to decide who may see salaries.
     config: runnables.RunnableConfig = {
-        "configurable": {"thread_id": memory_thread_key(user, thread_id)}
+        "configurable": {
+            "thread_id": memory_thread_key(user, thread_id),
+            orchestrator.USER_ROLE_KEY: user.role,
+        }
     }
     try:
         result = await agent_app.ainvoke(

@@ -27,6 +27,7 @@ class _Pools:
 
     pg_pool: asyncpg.Pool | None = None
     readonly_pg_pool: asyncpg.Pool | None = None
+    restricted_pg_pool: asyncpg.Pool | None = None
     redis_client: aioredis.Redis | None = None
     qdrant_client: async_qdrant_client.AsyncQdrantClient | None = None
 
@@ -56,6 +57,11 @@ async def init_pools() -> None:
     _pools.readonly_pg_pool = await asyncpg.create_pool(
         dsn=settings.analytics_database_uri, min_size=1, max_size=5
     )
+    # For non-admin callers: this user cannot read sensitive columns
+    # (salaries), so the database itself enforces the access rule.
+    _pools.restricted_pg_pool = await asyncpg.create_pool(
+        dsn=settings.restricted_analytics_database_uri, min_size=1, max_size=5
+    )
     _pools.redis_client = aioredis.Redis(
         host=settings.redis_host,
         port=settings.redis_port,
@@ -72,6 +78,8 @@ async def close_pools() -> None:
         await _pools.pg_pool.close()
     if _pools.readonly_pg_pool is not None:
         await _pools.readonly_pg_pool.close()
+    if _pools.restricted_pg_pool is not None:
+        await _pools.restricted_pg_pool.close()
     if _pools.redis_client is not None:
         await _pools.redis_client.aclose()
     if _pools.qdrant_client is not None:
@@ -114,6 +122,19 @@ def get_readonly_pg_pool() -> asyncpg.Pool:
     if _pools.readonly_pg_pool is None:
         raise NotInitializedError("Read-only Postgres pool is not initialized.")
     return _pools.readonly_pg_pool
+
+
+def get_restricted_pg_pool() -> asyncpg.Pool:
+    """Returns the read-only pool without access to sensitive columns.
+
+    Raises:
+        NotInitializedError: `init_pools()` has not run.
+    """
+    if _pools.restricted_pg_pool is None:
+        raise NotInitializedError(
+            "Restricted read-only Postgres pool is not initialized."
+        )
+    return _pools.restricted_pg_pool
 
 
 def get_redis_client() -> aioredis.Redis:

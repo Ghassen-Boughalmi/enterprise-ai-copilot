@@ -59,6 +59,7 @@ jobs:
       QDRANT_PORT: "6333"
       GROQ_API_KEY: not-used-by-unit-tests
       ANALYTICS_DB_PASSWORD: ci
+      RESTRICTED_ANALYTICS_DB_PASSWORD: ci
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

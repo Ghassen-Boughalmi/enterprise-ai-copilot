@@ -7,6 +7,7 @@ that must stay blocked; the real protection is the read-only database role.
 import datetime
 import decimal
 
+from asyncpg import exceptions as asyncpg_exceptions
 import pytest
 
 from app.services import analytics
@@ -267,11 +268,12 @@ def test_enforce_limit_keeps_double_dash_inside_string():
 
 @pytest.mark.asyncio
 async def test_query_error_is_not_leaked(monkeypatch):
-    async def fake_generate_sql(question):
-        del question  # Unused.
+    async def fake_generate_sql(question, schema):
+        del question, schema  # Unused.
         return "SELECT salary_bonus FROM employees"
 
-    async def failing_execute(sql, timeout=5.0):
+    async def failing_execute(sql, *, include_sensitive, timeout=5.0):
+        del sql, include_sensitive, timeout  # Unused.
         raise RuntimeError('column "salary_bonus" does not exist')
 
     monkeypatch.setattr(analytics, "generate_sql", fake_generate_sql)
@@ -281,3 +283,104 @@ async def test_query_error_is_not_leaked(monkeypatch):
     assert "salary_bonus" not in answer
     assert "does not exist" not in answer
     assert "rephras" in answer
+
+
+# --- Salary access by role (option B) ---
+
+
+def test_admin_schema_is_unchanged():
+    # Admins' SQL is generated from exactly the schema used before roles.
+    assert "  - salary (NUMERIC)" in analytics.SCHEMA_DESCRIPTION
+    assert analytics.SCHEMA_DESCRIPTION.startswith("\nTable: employees\n")
+
+
+def test_restricted_schema_hides_salaries_only():
+    restricted = analytics.RESTRICTED_SCHEMA_DESCRIPTION
+    assert "salary" not in restricted
+    for column in ("name", "role", "department", "hired_date", "amount"):
+        assert f"  - {column} (" in restricted
+    assert "never use SELECT *" in restricted
+
+
+class _Recorder:
+    """Fakes generate_sql and execute_query, recording what they were given."""
+
+    def __init__(self, sql="SELECT name FROM employees", error=None):
+        self.sql = sql
+        self.error = error
+        self.schema = None
+        self.include_sensitive = None
+
+    async def generate_sql(self, question, schema):
+        del question  # Unused.
+        self.schema = schema
+        return self.sql
+
+    async def execute_query(self, sql, *, include_sensitive, timeout=5.0):
+        del sql, timeout  # Unused.
+        self.include_sensitive = include_sensitive
+        if self.error is not None:
+            raise self.error
+        return [{"name": "Alice"}, {"name": "Bob"}]
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    fake = _Recorder()
+    monkeypatch.setattr(analytics, "generate_sql", fake.generate_sql)
+    monkeypatch.setattr(analytics, "execute_query", fake.execute_query)
+
+    async def fake_summary(question, results):
+        del question  # Unused.
+        return f"{len(results)} rows"
+
+    monkeypatch.setattr(analytics, "summarize_results", fake_summary)
+    return fake
+
+
+@pytest.mark.asyncio
+async def test_users_query_with_restricted_schema_and_user(recorder):
+    answer = await analytics.run_analytics_query("Who works here?")
+    assert answer == "2 rows"
+    assert recorder.schema == analytics.RESTRICTED_SCHEMA_DESCRIPTION
+    assert recorder.include_sensitive is False
+
+
+@pytest.mark.asyncio
+async def test_admins_query_with_full_schema_and_user(recorder):
+    await analytics.run_analytics_query(
+        "Who works here?", include_sensitive=True
+    )
+    assert recorder.schema == analytics.SCHEMA_DESCRIPTION
+    assert recorder.include_sensitive is True
+
+
+@pytest.mark.asyncio
+async def test_database_refusal_becomes_admin_only_message(recorder):
+    # If the LLM still writes SQL touching salaries, Postgres refuses it.
+    recorder.error = asyncpg_exceptions.InsufficientPrivilegeError(
+        "permission denied for table employees"
+    )
+    answer = await analytics.run_analytics_query("What is Alice's salary?")
+    assert answer == analytics.ADMIN_ONLY_MESSAGE
+    assert "permission denied" not in answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("question", "include_sensitive", "admin_only"),
+    [
+        ("What is Alice's salary?", False, True),
+        ("How much is Bob paid?", False, True),
+        ("What is the weather?", False, False),
+        ("What is Alice's salary?", True, False),  # Admins get the usual text.
+    ],
+)
+async def test_no_query_message_depends_on_topic_and_role(
+    recorder, question, include_sensitive, admin_only
+):
+    recorder.sql = analytics.NO_QUERY
+    answer = await analytics.run_analytics_query(
+        question, include_sensitive=include_sensitive
+    )
+    assert (answer == analytics.ADMIN_ONLY_MESSAGE) is admin_only
