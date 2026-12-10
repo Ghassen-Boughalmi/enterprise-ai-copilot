@@ -161,6 +161,18 @@ python -m app.main
 The API will be live at `http://localhost:8000`, with interactive docs at
 `http://localhost:8000/docs` (click **Authorize** and paste your key).
 
+### 7. Load the documents
+Policy questions are answered from the documents in `data/`, which must be
+ingested once (and again after you edit them, or after resetting Qdrant).
+With the app running and an **admin** key:
+```powershell
+curl.exe -X POST http://localhost:8000/rag/ingest `
+  -H "X-API-Key: <admin key>" -H "Content-Type: application/json" `
+  -d '{\"file_path\": \"data/company_policy.md\"}'
+```
+Without this step, policy questions get "No relevant internal policy
+documents were found."
+
 ### Or: run everything in Docker
 The `app` service is opt-in (profile `app`), so `docker compose up -d` keeps
 starting only the databases for local development.
