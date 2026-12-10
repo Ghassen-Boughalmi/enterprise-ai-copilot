@@ -79,6 +79,9 @@ python -m venv venv
 .\venv\Scripts\activate
 pip install -r requirements.txt
 ```
+To also run the tests and linters, install `requirements-dev.txt` instead (it
+includes `requirements.txt`). Versions are pinned to tested ones: upgrade
+deliberately by changing a version and re-running the tests.
 
 ### 2. Configure environment variables
 Create a `.env` file in the project root:
