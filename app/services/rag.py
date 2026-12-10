@@ -11,6 +11,7 @@ Typical usage example:
   answer = await rag.generate_rag_response("What is the hardware budget?")
 """
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -139,8 +140,13 @@ async def init_qdrant_collection() -> None:
     _LOGGER.info("Created Qdrant collection %r", COLLECTION_NAME)
 
 
+def _embed_query(query: str) -> list[float]:
+    """Embeds a search query (blocking; call via asyncio.to_thread)."""
+    return llm_clients.get_embeddings().embed_query(query)
+
+
 def _load_chunks(full_path: str) -> list[documents.Document]:
-    """Loads a text document and splits it into overlapping chunks."""
+    """Loads and chunks a text document (blocking; use asyncio.to_thread)."""
     loader = document_loaders.TextLoader(full_path, encoding="utf-8")
     splitter = langchain_text_splitters.RecursiveCharacterTextSplitter(
         chunk_size=_CHUNK_SIZE, chunk_overlap=_CHUNK_OVERLAP
@@ -151,7 +157,7 @@ def _load_chunks(full_path: str) -> list[documents.Document]:
 def _build_points(
     source: str, chunks: list[documents.Document]
 ) -> list[qdrant_models.PointStruct]:
-    """Embeds the chunks and wraps them as Qdrant points."""
+    """Embeds chunks as Qdrant points (blocking; use asyncio.to_thread)."""
     texts = [chunk.page_content for chunk in chunks]
     vectors = llm_clients.get_embeddings().embed_documents(texts)
     return [
@@ -207,9 +213,11 @@ async def ingest_document(file_path: str) -> int:
     if not os.path.isfile(full_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
-    chunks = _load_chunks(full_path)
+    # File reading, chunking and embedding are blocking CPU/disk work: run
+    # them in a worker thread so other requests are served meanwhile.
+    chunks = await asyncio.to_thread(_load_chunks, full_path)
     source = normalize_source(full_path)
-    points = _build_points(source, chunks)
+    points = await asyncio.to_thread(_build_points, source, chunks)
     await _replace_document_points(source, points)
     await invalidate_rag_cache()
 
@@ -230,7 +238,7 @@ async def search_knowledge_base(
         Up to `limit` dicts with keys "score", "content" and "source", most
         similar first.
     """
-    query_vector = llm_clients.get_embeddings().embed_query(query)
+    query_vector = await asyncio.to_thread(_embed_query, query)
     response = await db.get_qdrant_client().query_points(
         collection_name=COLLECTION_NAME, query=query_vector, limit=limit
     )

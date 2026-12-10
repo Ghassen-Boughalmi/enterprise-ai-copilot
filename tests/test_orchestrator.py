@@ -4,8 +4,11 @@ No network or Groq key is needed: `llm_clients.get_llm`/`get_fast_llm` are
 monkeypatched to return a RunnableLambda with a canned reply.
 """
 
+import typing
+
 from langchain_core import messages
 from langchain_core import runnables
+from langgraph.checkpoint import memory
 import pytest
 
 from app.agents import orchestrator
@@ -121,3 +124,54 @@ async def test_general_node_sends_identity_system_prompt(monkeypatch):
         "response": "Hello!",
         "history": [{"question": "Who are you?", "response": "Hello!"}],
     }
+
+
+# --- Conversation memory limits ---
+
+
+def test_history_keeps_only_the_newest_turns():
+    existing = [{"question": f"Q{i}", "response": "A"} for i in range(25)]
+    new = [{"question": "latest", "response": "A"}]
+
+    result = orchestrator.append_recent_turns(existing, new)
+
+    assert len(result) == orchestrator.MAX_STORED_TURNS
+    assert result[-1]["question"] == "latest"
+    assert result[0]["question"] == f"Q{26 - orchestrator.MAX_STORED_TURNS}"
+
+
+def test_history_reducer_is_wired_into_the_state():
+    hints = typing.get_type_hints(orchestrator.AgentState, include_extras=True)
+    assert orchestrator.append_recent_turns in hints["history"].__metadata__
+
+
+@pytest.mark.asyncio
+async def test_conversations_expire_when_idle(monkeypatch):
+    created = {}
+
+    # These abstract methods are unimplemented in LangGraph's InMemorySaver.
+    class _FakeSaver(memory.InMemorySaver):  # pylint: disable=abstract-method
+        """An in-memory saver that records the arguments it was built with."""
+
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+            super().__init__()
+
+        async def asetup(self):
+            pass
+
+    # A private holder, so the compiled test agent never leaks into other tests.
+    monkeypatch.setattr(orchestrator, "_runtime", orchestrator._Runtime())
+
+    monkeypatch.setattr(
+        orchestrator.redis_checkpoint, "AsyncRedisSaver", _FakeSaver
+    )
+    monkeypatch.setattr(config.get_settings(), "conversation_ttl_days", 2)
+
+    await orchestrator.init_agent_app()
+
+    assert created["ttl"] == {
+        "default_ttl": 2 * 24 * 60,
+        "refresh_on_read": True,
+    }
+    assert orchestrator.get_agent_app() is not None
