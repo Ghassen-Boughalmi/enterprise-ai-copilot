@@ -1,4 +1,7 @@
-version: '3.8'
+# Databases only (local development, integration tests):
+#   docker compose up -d
+# Databases + the API in a container (http://localhost:8000):
+#   docker compose --profile app up -d --build
 
 services:
   # 1. PostgreSQL - Relational Data & User Memory
@@ -31,7 +34,8 @@ services:
 
   # 3. Redis - Fast Short-Term Agent State
   redis:
-    image: redis/redis-stack-server:latest
+    # Redis 7.4.7 (Redis Stack), pinned by digest so it never changes silently.
+    image: redis/redis-stack-server@sha256:798ab84d9f266936b034ab11c4d04a2b8e4b441884c5aa7d17ac951eefdf742a
     container_name: copilot_redis
     ports:
       - "6379:6379"
@@ -42,6 +46,33 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # 4. The API itself. Opt-in (profile "app") so that `docker compose up -d`
+  # keeps starting only the databases for local development.
+  app:
+    build: .
+    image: enterprise-ai-copilot:local
+    container_name: copilot_app
+    profiles: ["app"]
+    env_file: .env
+    # Inside the Compose network the databases are reached by service name and
+    # container port, not via localhost and the host ports used in .env.
+    environment:
+      POSTGRES_SERVER: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: "6333"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
 
 volumes:
   postgres_data:

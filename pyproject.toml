@@ -83,6 +83,11 @@ disable = [
     "fixme",
 ]
 
+[tool.pytest.ini_options]
+markers = [
+    "integration: needs Docker (Postgres, Redis, Qdrant) and a Groq key",
+]
+
 [tool.mypy]
 plugins = ["pydantic.mypy"]
 ignore_missing_imports = true

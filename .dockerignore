@@ -13,3 +13,10 @@ __pycache__/
 .ruff_cache/
 coverage.xml
 htmlcov/
+
+# Not needed inside the image.
+tests/
+.github/
+Dockerfile
+docker-compose.yml
+README.md
