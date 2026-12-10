@@ -24,13 +24,19 @@ services:
 
   # 2. Qdrant - Vector Database for RAG
   qdrant:
-    image: qdrant/qdrant:v1.12.4   # or :latest
+    # Keep the same minor version as qdrant-client in requirements.txt
+    # (checked by tests/test_deployment.py).
+    image: qdrant/qdrant:v1.19.2
     container_name: copilot_qdrant
     ports:
       - "${QDRANT_PORT:-6333}:6333"
       - "6334:6334"
     volumes:
-      - qdrant_data:/qdrant/storage
+      # A fresh volume for 1.19: Qdrant only reads data from the previous
+      # minor version, and 1.12 data is 7 versions behind. The content is
+      # rebuilt from data/ with POST /rag/ingest. The old `qdrant_data`
+      # volume is left untouched (delete it once you no longer need it).
+      - qdrant_data_v1_19:/qdrant/storage
 
   # 3. Redis - Fast Short-Term Agent State
   redis:
@@ -76,5 +82,5 @@ services:
 
 volumes:
   postgres_data:
-  qdrant_data:
+  qdrant_data_v1_19:
   redis_data:
