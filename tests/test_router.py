@@ -14,6 +14,9 @@ from app import main
 from app.core import config
 from app.core import security
 
+# Skipped in CI: run with `pytest -m integration` while Docker is up.
+pytestmark = pytest.mark.integration
+
 _TEST_KEY = "integration-test-key-0123456789abcdef"
 
 

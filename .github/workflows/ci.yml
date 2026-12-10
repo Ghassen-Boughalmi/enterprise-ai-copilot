@@ -1,0 +1,85 @@
+# Continuous integration: runs on every pull request and every push to main.
+#
+#   lint   - Black, ruff, pylint and mypy (Google Python Style Guide)
+#   test   - unit tests; the integration tests (tests/test_router.py) need the
+#            databases and a Groq key, so they are run locally instead
+#   docker - builds the image, so a broken Dockerfile fails before merge
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Black
+        run: black --check app scripts tests
+      - name: Ruff
+        run: ruff check .
+      - name: Pylint
+        run: pylint app scripts tests
+      - name: Mypy
+        run: mypy app scripts
+
+  test:
+    runs-on: ubuntu-latest
+    # Unit tests replace every database and LLM with fakes, but the settings
+    # still require these values to exist. They are placeholders, not secrets.
+    env:
+      POSTGRES_USER: ci
+      POSTGRES_PASSWORD: ci
+      POSTGRES_SERVER: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ci
+      REDIS_HOST: localhost
+      REDIS_PORT: "6379"
+      QDRANT_HOST: localhost
+      QDRANT_PORT: "6333"
+      GROQ_API_KEY: not-used-by-unit-tests
+      ANALYTICS_DB_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Unit tests
+        run: pytest -m "not integration" -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          tags: enterprise-ai-copilot:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,5 +1,7 @@
 # Enterprise Financial & Operations AI Co-Pilot
 
+[![CI](https://github.com/Ghassen-Boughalmi/enterprise-ai-copilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Ghassen-Boughalmi/enterprise-ai-copilot/actions/workflows/ci.yml)
+
 ## 📌 Project Overview
 An end-to-end, enterprise-grade multi-agent AI system that automates internal knowledge
 retrieval (RAG), structured database analytics (Text-to-SQL), and multi-turn conversational
@@ -61,7 +63,7 @@ and full observability.
 - [x] **Phase 4:** Redis-backed multi-turn conversation memory (`thread_id`), follow-up resolution
 - [x] **Phase 5:** SQL security hardening — read-only DB role, regex validation, `LIMIT` enforcement
 - [x] **Phase 6:** Observability — LangSmith tracing on every node
-- [ ] **Phase 7:** Deployment / CI pipeline
+- [x] **Phase 7:** Docker image (non-root, model baked in) + GitHub Actions CI (lint, unit tests, image build)
 
 ---
 
@@ -159,16 +161,35 @@ python -m app.main
 The API will be live at `http://localhost:8000`, with interactive docs at
 `http://localhost:8000/docs` (click **Authorize** and paste your key).
 
+### Or: run everything in Docker
+The `app` service is opt-in (profile `app`), so `docker compose up -d` keeps
+starting only the databases for local development.
+```powershell
+docker compose --profile app up -d --build
+docker compose run --rm app python -m scripts.seed_db
+docker compose run --rm app python -m scripts.create_readonly_role
+```
+The container reads the same `.env`, runs as a non-root user, and includes the
+embedding model, so it needs no download at startup. Stop it with
+`docker compose --profile app down` (the database volumes are kept).
+
 ---
 
 ## 🧪 Testing
 ```powershell
+pytest -m "not integration"      # unit tests: in-memory fakes, no Docker needed
 docker compose up -d
-pytest tests/ -v
+pytest -m integration            # full API tests: real databases and Groq
 ```
-- `tests/test_analytics.py`, `tests/test_orchestrator.py`, `tests/test_rag.py` and
-  `tests/test_security.py` — unit tests with in-memory fakes, no Docker needed
-- `tests/test_router.py` — full API integration tests, requires Docker running and a valid `.env`
+- Unit tests (`test_analytics`, `test_orchestrator`, `test_rag`, `test_security`,
+  `test_deployment`) replace every database and LLM with fakes.
+- `tests/test_router.py` is marked `integration`: it needs Docker running and a
+  valid `.env` (including a real `GROQ_API_KEY`).
+
+**Continuous integration:** every pull request and push to `main` runs
+`.github/workflows/ci.yml`: Black, ruff, pylint and mypy, the unit tests, and a
+Docker image build. Integration tests are not run in CI (they need the
+databases and a Groq key).
 
 ---
 
