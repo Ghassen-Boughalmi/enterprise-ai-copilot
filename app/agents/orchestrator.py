@@ -20,6 +20,7 @@ import logging
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core import prompts
+from langchain_core import runnables
 from langgraph import graph
 from langgraph.checkpoint.redis import aio as redis_checkpoint
 from langgraph.graph import state as langgraph_state
@@ -110,6 +111,9 @@ _PRONOUN_HINTS = frozenset(
 )
 _AMBIGUOUS_WORD_THRESHOLD = 6
 _HISTORY_TURNS_IN_PROMPT = 3
+# Key in the run configuration's "configurable" dict holding the caller's
+# role ("admin" or "user"), set by the API from the authenticated key.
+USER_ROLE_KEY = "user_role"
 # Turns kept in a conversation's stored state. Only the last
 # _HISTORY_TURNS_IN_PROMPT reach the LLM; keeping a few more gives headroom,
 # while the cap stops long conversations from growing without bound (every
@@ -278,9 +282,29 @@ async def rag_node(state: AgentState) -> dict[str, Any]:
     return _turn(state, answer)
 
 
-async def analytics_node(state: AgentState) -> dict[str, Any]:
-    """Answers data questions with the read-only Text-to-SQL pipeline."""
-    answer = await analytics.run_analytics_query(state["standalone_question"])
+def caller_is_admin(run_config: runnables.RunnableConfig) -> bool:
+    """Whether the request was made with an admin API key.
+
+    The role comes from the run configuration that the API builds from the
+    authenticated key, never from the conversation state, so nothing a user
+    sends can change it. A missing role counts as non-admin (fails closed).
+    """
+    configurable = run_config.get("configurable") or {}
+    return configurable.get(USER_ROLE_KEY) == "admin"
+
+
+async def analytics_node(
+    state: AgentState, config: runnables.RunnableConfig
+) -> dict[str, Any]:
+    """Answers data questions with the read-only Text-to-SQL pipeline.
+
+    Non-admins query through the restricted database user, which cannot read
+    salaries. LangGraph passes the run configuration as `config` (the name
+    is required by LangGraph).
+    """
+    answer = await analytics.run_analytics_query(
+        state["standalone_question"], include_sensitive=caller_is_admin(config)
+    )
     return _turn(state, answer)
 
 

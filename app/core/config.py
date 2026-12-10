@@ -36,6 +36,10 @@ class Settings(pydantic_settings.BaseSettings):
         fast_llm_model: Groq model for routing, rewriting and SQL generation.
         analytics_db_user: Read-only Postgres user for Text-to-SQL queries.
         analytics_db_password: Password of `analytics_db_user`.
+        restricted_analytics_db_user: Read-only Postgres user for non-admin
+          Text-to-SQL queries; cannot read sensitive columns (salaries).
+        restricted_analytics_db_password: Password of
+          `restricted_analytics_db_user`.
         api_keys: Comma-separated `user_id:role:sha256_of_key` entries; empty
           means no key is valid. See `app.core.security`.
         langchain_tracing_v2: Whether LangSmith tracing is enabled.
@@ -70,6 +74,8 @@ class Settings(pydantic_settings.BaseSettings):
 
     analytics_db_user: str = "readonly_ai"
     analytics_db_password: str
+    restricted_analytics_db_user: str = "restricted_ai"
+    restricted_analytics_db_password: str
 
     api_keys: str = ""
 
@@ -85,6 +91,17 @@ class Settings(pydantic_settings.BaseSettings):
         return _postgres_uri(
             self.postgres_user,
             self.postgres_password,
+            self.postgres_server,
+            self.postgres_port,
+            self.postgres_db,
+        )
+
+    @property
+    def restricted_analytics_database_uri(self) -> str:
+        """The Postgres URI for the read-only user without sensitive columns."""
+        return _postgres_uri(
+            self.restricted_analytics_db_user,
+            self.restricted_analytics_db_password,
             self.postgres_server,
             self.postgres_port,
             self.postgres_db,

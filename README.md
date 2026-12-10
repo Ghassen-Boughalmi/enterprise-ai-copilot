@@ -139,6 +139,10 @@ docker compose up -d
 python -m scripts.seed_db
 python -m scripts.create_readonly_role
 ```
+`create_readonly_role` sets up two read-only database users for Text-to-SQL:
+`readonly_ai` (admins' questions, all columns) and `restricted_ai` (everyone
+else, all columns **except salaries**). Re-run it after re-seeding or adding
+tables.
 
 ### 5. Create API keys
 Every `/rag/*` endpoint requires an `X-API-Key` header. Create an admin key (can
@@ -255,9 +259,13 @@ user sending the same `thread_id` gets a separate, empty conversation.
   keys are stored; document ingestion is restricted to `admin` keys.
 - Conversation memory is scoped per user, and thread IDs are random UUIDs, so users
   cannot read or continue each other's conversations.
-- The analytics engine (Text-to-SQL) connects to Postgres using a dedicated **read-only**
-  role (`readonly_ai`) — it cannot `INSERT`/`UPDATE`/`DELETE`/`DROP` under any circumstances,
+- The analytics engine (Text-to-SQL) connects to Postgres using dedicated **read-only**
+  roles — they cannot `INSERT`/`UPDATE`/`DELETE`/`DROP` under any circumstances,
   enforced at the database level.
+- **Salaries are visible to admins only.** Non-admin questions run as `restricted_ai`,
+  a role with column-level permissions that excludes `employees.salary`, so Postgres
+  itself refuses any query reading it (even one the LLM was tricked into writing).
+  The role comes from the API key on the server, never from the request.
 - All LLM-generated SQL is validated to be a single `SELECT` statement before execution,
   and automatically capped with `LIMIT 100`.
 - Never commit `.env` — it's already covered in `.gitignore`.

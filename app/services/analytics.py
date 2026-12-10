@@ -14,6 +14,7 @@ import logging
 import re
 from typing import Any
 
+from asyncpg import exceptions as asyncpg_exceptions
 from langchain_core import prompts
 
 from app.core import db
@@ -40,6 +41,49 @@ Table: transactions
   - department (VARCHAR)
   - transaction_date (DATE)
 """
+
+# Columns only admins may read. The rule is enforced by the database:
+# scripts/create_readonly_role.py grants the restricted user every column
+# except these. They are also left out of the schema non-admins' SQL is
+# generated from, so the LLM does not try to use them.
+SENSITIVE_COLUMNS: dict[str, tuple[str, ...]] = {"employees": ("salary",)}
+
+ADMIN_ONLY_MESSAGE = "Salary information is only available to administrators."
+
+# Words that suggest a question is about the sensitive data; only used to
+# choose a clearer message for non-admins, never to grant access.
+_SENSITIVE_TOPIC = re.compile(
+    r"\b(salar(y|ies)|pay|paid|compensation|wages?|earn(s|ed|ing|ings)?|"
+    r"income)\b",
+    re.IGNORECASE,
+)
+
+_RESTRICTED_SCHEMA_NOTE = (
+    "\nNote: some columns are hidden at this access level. Always name the "
+    "columns you need explicitly; never use SELECT *.\n"
+)
+
+
+def _remove_sensitive_columns(schema: str) -> str:
+    """Drops the SENSITIVE_COLUMNS lines from a schema description."""
+    kept = []
+    table = ""
+    for line in schema.split("\n"):
+        if line.startswith("Table: "):
+            table = line.removeprefix("Table: ").strip()
+        if line.startswith("  - "):
+            column = line.removeprefix("  - ").split(" ", 1)[0]
+            if column in SENSITIVE_COLUMNS.get(table, ()):
+                continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+# What non-admins' SQL is generated from. SELECT * would fail for them (it
+# includes the hidden columns), hence the note.
+RESTRICTED_SCHEMA_DESCRIPTION = (
+    _remove_sensitive_columns(SCHEMA_DESCRIPTION) + _RESTRICTED_SCHEMA_NOTE
+)
 
 SQL_SYSTEM_PROMPT = """\
 You are a PostgreSQL expert. Given the schema below, write a single, safe, \
@@ -183,13 +227,14 @@ def enforce_limit(sql: str, max_rows: int = MAX_ROWS) -> str:
     )
 
 
-async def generate_sql(question: str) -> str:
+async def generate_sql(question: str, schema: str = SCHEMA_DESCRIPTION) -> str:
     """Asks the fast LLM to translate a question into SQL.
 
     SQL generation from a fixed schema does not need the full model.
 
     Args:
         question: The user's question.
+        schema: The schema description the SQL may use.
 
     Returns:
         The SQL text with any markdown code fences removed, or NO_QUERY if the
@@ -199,29 +244,38 @@ async def generate_sql(question: str) -> str:
         [("system", SQL_SYSTEM_PROMPT), ("human", "{question}")]
     )
     chain = prompt | llm_clients.get_fast_llm()
-    response = await chain.ainvoke(
-        {"schema": SCHEMA_DESCRIPTION, "question": question}
-    )
+    response = await chain.ainvoke({"schema": schema, "question": question})
     return _CODE_FENCE.sub("", str(response.content).strip()).strip()
 
 
 async def execute_query(
-    sql: str, timeout: float = _QUERY_TIMEOUT_SECONDS
+    sql: str,
+    *,
+    include_sensitive: bool,
+    timeout: float = _QUERY_TIMEOUT_SECONDS,
 ) -> list[dict[str, Any]]:
-    """Runs a validated query with the read-only database user.
+    """Runs a validated query with a read-only database user.
 
     Args:
         sql: A query that passed `is_safe_select` and `enforce_limit`.
+        include_sensitive: Use the user that may read SENSITIVE_COLUMNS
+          (admins); otherwise the restricted user, for whom the database
+          refuses any query touching them.
         timeout: Seconds before the query is cancelled.
 
     Returns:
         One dict per row, keyed by column name.
 
     Raises:
-        asyncpg.PostgresError: The database rejected the query.
+        asyncpg.PostgresError: The database rejected the query, e.g.
+          InsufficientPrivilegeError for a sensitive column.
         TimeoutError: The query took longer than `timeout`.
     """
-    async with db.get_readonly_pg_pool().acquire() as connection:
+    if include_sensitive:
+        pool = db.get_readonly_pg_pool()
+    else:
+        pool = db.get_restricted_pg_pool()
+    async with pool.acquire() as connection:
         rows = await connection.fetch(sql, timeout=timeout)
     return [dict(row) for row in rows]
 
@@ -298,33 +352,16 @@ def _try_trivial_summary(results: list[dict[str, Any]]) -> str | None:
     return f"The {label} is {format_value(value)}."
 
 
-async def run_analytics_query(question: str) -> str:
-    """Answers a question from the database: generate, check, run, summarize.
-
-    Never raises for a bad or failing query; the user gets a message asking
-    them to rephrase, and details go to the server log only.
-
-    Args:
-        question: The user's question.
-
-    Returns:
-        The answer text.
-    """
-    sql = await generate_sql(question)
-    if sql.strip().upper() == NO_QUERY:
-        return (
-            "I couldn't map that question to the available data "
-            "(employees and transactions records)."
-        )
-    if not is_safe_select(sql):
-        return (
-            "I generated a query that didn't pass safety validation, so I "
-            "won't run it. Try rephrasing your question."
-        )
-    sql = enforce_limit(sql)
-
+async def _execute_for_caller(
+    sql: str, include_sensitive: bool
+) -> list[dict[str, Any]] | str:
+    """Runs the query, or returns the message to show if it fails."""
     try:
-        results = await execute_query(sql)
+        return await execute_query(sql, include_sensitive=include_sensitive)
+    except asyncpg_exceptions.InsufficientPrivilegeError:
+        # Expected for non-admins whose SQL touched a sensitive column.
+        _LOGGER.info("Blocked a query needing admin access. SQL: %s", sql)
+        return ADMIN_ONLY_MESSAGE
     # Isolation point around LLM-generated SQL: any failure is logged with the
     # SQL, and the user gets a generic message (the raw database error would
     # expose table and column names).
@@ -335,6 +372,52 @@ async def run_analytics_query(question: str) -> str:
             "for example by naming the department, category or time period."
         )
 
+
+def _refusal(question: str, sql: str, include_sensitive: bool) -> str | None:
+    """Returns why generated SQL will not be run, or None if it may run."""
+    if sql.strip().upper() == NO_QUERY:
+        if not include_sensitive and _SENSITIVE_TOPIC.search(question):
+            return ADMIN_ONLY_MESSAGE
+        return (
+            "I couldn't map that question to the available data "
+            "(employees and transactions records)."
+        )
+    if not is_safe_select(sql):
+        return (
+            "I generated a query that didn't pass safety validation, so I "
+            "won't run it. Try rephrasing your question."
+        )
+    return None
+
+
+async def run_analytics_query(
+    question: str, *, include_sensitive: bool = False
+) -> str:
+    """Answers a question from the database: generate, check, run, summarize.
+
+    Never raises for a bad or failing query; the user gets a message asking
+    them to rephrase, and details go to the server log only.
+
+    Args:
+        question: The user's question.
+        include_sensitive: Whether the caller may see SENSITIVE_COLUMNS
+          (admins). Defaults to False, so a missing role fails closed.
+
+    Returns:
+        The answer text.
+    """
+    if include_sensitive:
+        schema = SCHEMA_DESCRIPTION
+    else:
+        schema = RESTRICTED_SCHEMA_DESCRIPTION
+    sql = await generate_sql(question, schema)
+    refusal = _refusal(question, sql, include_sensitive)
+    if refusal is not None:
+        return refusal
+
+    results = await _execute_for_caller(enforce_limit(sql), include_sensitive)
+    if isinstance(results, str):
+        return results
     if not results:
         return "No matching data was found for that query."
     trivial = _try_trivial_summary(results)

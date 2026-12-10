@@ -99,9 +99,11 @@ class _FakeAgent:
 
     def __init__(self):
         self.threads = []
+        self.roles = []
 
     async def ainvoke(self, state, config):
         self.threads.append(config["configurable"]["thread_id"])
+        self.roles.append(config["configurable"]["user_role"])
         return {"response": f"echo: {state['question']}"}
 
 
@@ -269,3 +271,20 @@ def test_internal_error_is_generic_with_reference(client, monkeypatch, caplog):
         for record in caplog.records
     )
     assert "secret-model" in caplog.text
+
+
+def test_chat_passes_the_role_from_the_api_key(client, agent):
+    for key in (_ALICE_KEY, _ADMIN_KEY):
+        client.post(
+            "/rag/chat", json={"message": "hi"}, headers={"X-API-Key": key}
+        )
+    assert agent.roles == ["user", "admin"]
+
+
+def test_chat_ignores_a_role_sent_in_the_request_body(client, agent):
+    client.post(
+        "/rag/chat",
+        json={"message": "hi", "user_role": "admin"},
+        headers={"X-API-Key": _ALICE_KEY},
+    )
+    assert agent.roles == ["user"]

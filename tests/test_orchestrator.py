@@ -175,3 +175,42 @@ async def test_conversations_expire_when_idle(monkeypatch):
         "refresh_on_read": True,
     }
     assert orchestrator.get_agent_app() is not None
+
+
+# --- Caller role for analytics ---
+
+
+@pytest.mark.parametrize(
+    ("run_config", "expected"),
+    [
+        ({"configurable": {"user_role": "admin"}}, True),
+        ({"configurable": {"user_role": "user"}}, False),
+        ({"configurable": {}}, False),  # Missing role fails closed.
+        ({}, False),
+    ],
+)
+def test_caller_is_admin(run_config, expected):
+    assert orchestrator.caller_is_admin(run_config) is expected
+
+
+@pytest.mark.asyncio
+async def test_analytics_node_passes_the_callers_access(monkeypatch):
+    seen = []
+
+    async def fake_query(question, *, include_sensitive):
+        seen.append(include_sensitive)
+        return f"answer to {question}"
+
+    monkeypatch.setattr(
+        orchestrator.analytics, "run_analytics_query", fake_query
+    )
+    state = {"question": "q", "standalone_question": "q"}
+
+    await orchestrator.analytics_node(
+        state, {"configurable": {"user_role": "user"}}
+    )
+    await orchestrator.analytics_node(
+        state, {"configurable": {"user_role": "admin"}}
+    )
+
+    assert seen == [False, True]
