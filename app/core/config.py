@@ -41,6 +41,8 @@ class Settings(pydantic_settings.BaseSettings):
         langchain_tracing_v2: Whether LangSmith tracing is enabled.
         langchain_api_key: LangSmith API key.
         langchain_project: LangSmith project name.
+        conversation_ttl_days: Days of inactivity after which a conversation's
+          stored memory is deleted from Redis.
     """
 
     model_config = pydantic_settings.SettingsConfigDict(env_file=".env")
@@ -74,6 +76,8 @@ class Settings(pydantic_settings.BaseSettings):
     langchain_tracing_v2: bool = False
     langchain_api_key: str = ""
     langchain_project: str = "enterprise-ai-copilot"
+
+    conversation_ttl_days: int = 7
 
     @property
     def database_uri(self) -> str:

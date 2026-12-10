@@ -10,11 +10,13 @@ Typical usage:
   uvicorn app.main:app        # Any ASGI server.
 """
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 import contextlib
 import logging
 
 import fastapi
+from fastapi import responses
 import uvicorn
 
 from app.agents import orchestrator
@@ -25,6 +27,8 @@ from app.core import security
 from app.services import rag
 
 _LOGGER = logging.getLogger(__name__)
+
+_HEALTH_TIMEOUT_SECONDS = 3.0
 
 
 @contextlib.asynccontextmanager
@@ -59,19 +63,57 @@ async def lifespan(app_instance: fastapi.FastAPI) -> AsyncIterator[None]:
         _LOGGER.info("Closed database connections.")
 
 
-async def health_check() -> dict[str, object]:
-    """Reports whether Postgres and Redis are reachable."""
+async def _check_postgres() -> bool:
+    """Whether Postgres answers a trivial query."""
+    async with db.get_pg_pool().acquire() as connection:
+        return await connection.fetchval("SELECT 1") == 1
+
+
+async def _check_redis() -> bool:
+    """Whether Redis answers a ping."""
     # redis-py shares type stubs between its sync and async clients, so
     # ping() is typed as "bool | Awaitable[bool]"; the async client awaits.
-    redis_ok = await db.get_redis_client().ping()  # type: ignore[misc]
-    async with db.get_pg_pool().acquire() as connection:
-        postgres_ok = await connection.fetchval("SELECT 1") == 1
-    return {
-        "status": "healthy",
-        "postgres": postgres_ok,
-        "redis": redis_ok,
-        "qdrant": "connected",
-    }
+    return bool(await db.get_redis_client().ping())  # type: ignore[misc]
+
+
+async def _check_qdrant() -> bool:
+    """Whether Qdrant answers a collection listing."""
+    await db.get_qdrant_client().get_collections()
+    return True
+
+
+async def _probe(name: str, check: Callable[[], Awaitable[bool]]) -> bool:
+    """Runs one health check, turning any failure or timeout into False.
+
+    The reason is logged, never returned: the health endpoint is public.
+    """
+    try:
+        return await asyncio.wait_for(check(), timeout=_HEALTH_TIMEOUT_SECONDS)
+    # Isolation point: a broken dependency must be reported, not raised.
+    except Exception:  # pylint: disable=broad-exception-caught
+        _LOGGER.warning("Health check failed for %s", name, exc_info=True)
+        return False
+
+
+async def health_check() -> responses.JSONResponse:
+    """Reports whether Postgres, Redis and Qdrant are reachable.
+
+    All three are checked concurrently, each with a timeout. Returns 200 with
+    "healthy" when all are up, otherwise 503 with "unhealthy", so container
+    health checks and load balancers can act on the status code alone.
+    """
+    names = ("postgres", "redis", "qdrant")
+    results = await asyncio.gather(
+        _probe("postgres", _check_postgres),
+        _probe("redis", _check_redis),
+        _probe("qdrant", _check_qdrant),
+    )
+    checks = dict(zip(names, results, strict=True))
+    healthy = all(results)
+    return responses.JSONResponse(
+        status_code=200 if healthy else 503,
+        content={"status": "healthy" if healthy else "unhealthy", **checks},
+    )
 
 
 def create_app() -> fastapi.FastAPI:

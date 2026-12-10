@@ -9,7 +9,9 @@ Uses in-memory fakes for Qdrant, Redis, embeddings and the LLM, so no Docker is
 needed.
 """
 
+import asyncio
 import sys
+import time
 import uuid
 
 import fastapi
@@ -336,3 +338,69 @@ async def test_ingest_route_returns_404_for_missing_file():
     with pytest.raises(fastapi.HTTPException) as exc:
         await api_router.ingest_rag_document(request)
     assert exc.value.status_code == 404
+
+
+# --- Blocking work runs off the event loop ---
+
+
+class _SlowEmbeddings:
+    """Blocks its thread like a real CPU-bound embedding model."""
+
+    def embed_documents(self, texts):
+        time.sleep(0.3)
+        return [[0.0] * 384 for _ in texts]
+
+    def embed_query(self, query):
+        del query  # Unused.
+        time.sleep(0.3)
+        return [0.0] * 384
+
+
+async def _count_ticks(stop):
+    """Counts how often the event loop gets to run while `stop` is unset."""
+    ticks = 0
+    while not stop.is_set():
+        await asyncio.sleep(0.01)
+        ticks += 1
+    return ticks
+
+
+@pytest.mark.asyncio
+async def test_ingest_does_not_block_other_requests(fake_env, monkeypatch):
+    data_dir, _ = fake_env
+    embeddings = _SlowEmbeddings()
+    monkeypatch.setattr(llm_clients, "get_embeddings", lambda: embeddings)
+    _write_doc(data_dir / "a.md", ["a", "b"])
+
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_count_ticks(stop))
+    await rag.ingest_document("data/a.md")
+    stop.set()
+
+    # With the 0.3 s of embedding on the event loop, the ticker would be
+    # frozen (0-1 ticks). In a worker thread it keeps running.
+    assert await ticker >= 10
+
+
+class _FakeQueryResponse:
+    points = []
+
+
+class _FakeQdrantQuery:
+    async def query_points(self, collection_name, query, limit):
+        del collection_name, query, limit  # Unused.
+        return _FakeQueryResponse()
+
+
+@pytest.mark.asyncio
+async def test_search_does_not_block_other_requests(monkeypatch):
+    embeddings = _SlowEmbeddings()
+    monkeypatch.setattr(llm_clients, "get_embeddings", lambda: embeddings)
+    monkeypatch.setattr(db._pools, "qdrant_client", _FakeQdrantQuery())
+
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_count_ticks(stop))
+    await rag.search_knowledge_base("budget")
+    stop.set()
+
+    assert await ticker >= 10

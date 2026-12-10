@@ -17,7 +17,6 @@ Typical usage example:
 
 import dataclasses
 import logging
-import operator
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core import prompts
@@ -111,8 +110,29 @@ _PRONOUN_HINTS = frozenset(
 )
 _AMBIGUOUS_WORD_THRESHOLD = 6
 _HISTORY_TURNS_IN_PROMPT = 3
+# Turns kept in a conversation's stored state. Only the last
+# _HISTORY_TURNS_IN_PROMPT reach the LLM; keeping a few more gives headroom,
+# while the cap stops long conversations from growing without bound (every
+# checkpoint stores the whole state).
+MAX_STORED_TURNS = 20
+_MINUTES_PER_DAY = 24 * 60
 
 Intent = Literal["rag", "analytics", "general"]
+
+
+def append_recent_turns(
+    existing: list[dict[str, str]], new: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    """LangGraph reducer for the history: appends, keeps the newest turns.
+
+    Args:
+        existing: The stored turns, oldest first.
+        new: The turns a node just produced.
+
+    Returns:
+        The combined turns, cut to the last MAX_STORED_TURNS.
+    """
+    return (existing + new)[-MAX_STORED_TURNS:]
 
 
 class AgentState(TypedDict, total=False):
@@ -124,14 +144,15 @@ class AgentState(TypedDict, total=False):
         intent: Which answer node handles the message.
         response: The answer.
         history: All (question, response) turns of the thread; LangGraph
-          appends each node's new turns (operator.add).
+          appends each node's new turns and keeps the last MAX_STORED_TURNS
+          (`append_recent_turns`).
     """
 
     question: str
     standalone_question: str
     intent: str
     response: str
-    history: Annotated[list[dict[str, str]], operator.add]
+    history: Annotated[list[dict[str, str]], append_recent_turns]
 
 
 class RouteDecision(pydantic.BaseModel):
@@ -316,7 +337,15 @@ async def init_agent_app() -> None:
     """
     settings = config.get_settings()
     redis_url = f"redis://{settings.redis_host}:{settings.redis_port}"
-    checkpointer = redis_checkpoint.AsyncRedisSaver(redis_url=redis_url)
+    # Idle conversations expire after conversation_ttl_days; reading a
+    # conversation restarts its clock, so active ones are kept.
+    checkpointer = redis_checkpoint.AsyncRedisSaver(
+        redis_url=redis_url,
+        ttl={
+            "default_ttl": settings.conversation_ttl_days * _MINUTES_PER_DAY,
+            "refresh_on_read": True,
+        },
+    )
     await checkpointer.asetup()
     _runtime.checkpointer = checkpointer
     _runtime.agent_app = _build_workflow().compile(checkpointer=checkpointer)
