@@ -112,7 +112,7 @@ async def test_general_node_sends_identity_system_prompt(monkeypatch):
     monkeypatch.setattr(config.get_settings(), "project_name", "Acme Co-Pilot")
 
     out = await orchestrator.general_node(
-        {"question": "Who are you?", "standalone_question": "Who are you?"}
+        {"question": "Who are you?", "standalone_question": "Who are you?"}, {}
     )
 
     system, human = seen[0]

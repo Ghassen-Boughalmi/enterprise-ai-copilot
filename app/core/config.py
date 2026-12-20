@@ -47,6 +47,9 @@ class Settings(pydantic_settings.BaseSettings):
         langchain_project: LangSmith project name.
         conversation_ttl_days: Days of inactivity after which a conversation's
           stored memory is deleted from Redis.
+        memory_enabled: Whether the agent keeps long-term memory of each user.
+        memory_consolidate_every: New chats needed before they are distilled
+          into facts about the user.
     """
 
     model_config = pydantic_settings.SettingsConfigDict(env_file=".env")
@@ -84,6 +87,9 @@ class Settings(pydantic_settings.BaseSettings):
     langchain_project: str = "enterprise-ai-copilot"
 
     conversation_ttl_days: int = 7
+
+    memory_enabled: bool = True
+    memory_consolidate_every: int = 5
 
     @property
     def database_uri(self) -> str:

@@ -1,0 +1,2 @@
+- Start with the direct answer, then add conditions or exceptions if there are any.
+- Follow the user's known preferences for length, language and format.

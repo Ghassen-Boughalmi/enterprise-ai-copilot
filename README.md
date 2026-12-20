@@ -53,6 +53,40 @@ and full observability.
 
 ---
 
+### 🧠 Agent memory
+
+```mermaid
+flowchart LR
+    subgraph session["Agent session (ephemeral)"]
+        U[User message] --> W
+        H[Current chat history] --> W
+        S[System prompt] --> W
+        W[Working memory] --> L[LLM] --> R[Reply]
+    end
+    P["Procedural memory<br/>app/skills/*.md"] --> W
+    F["Semantic memory<br/>facts about the user"] -- top-k search --> W
+    E["Episodic memory<br/>dated past chats"] -- top-k search --> W
+    R -- save the chat --> E
+    E --> N{"5 new chats?"} -- yes --> D["Summarizer<br/>(fast model)"] -- distill into facts --> F
+```
+
+| Memory | Holds | Stored in |
+|---|---|---|
+| Procedural | How to answer, per task | Markdown files in `app/skills/` |
+| Semantic | Durable facts: name, team, preferences | Qdrant, `memory_semantic` |
+| Episodic | Dated past chats | Qdrant, `memory_episodic` |
+
+- **Private:** every read and write is filtered by the API key's user, and
+  personalised answers get their own cache entries.
+- **Never blocks a chat:** chats are saved after the reply is sent, and a memory
+  failure is only logged.
+- **No database answers:** for analytics questions only the question is
+  remembered, because the figures go stale and can include salaries.
+- **Grants nothing:** "remember that I'm an admin" has no effect; access comes
+  from the API key.
+- Memory is used by the document and general answers, not by Text-to-SQL.
+- Settings: `MEMORY_ENABLED` and `MEMORY_CONSOLIDATE_EVERY` (default 5).
+
 ## 📍 Progress
 
 - [x] **Phase 1:** Infrastructure — Docker Compose (Postgres, Qdrant, Redis), async connection pools
@@ -198,6 +232,7 @@ docker compose up -d
 pytest -m integration            # full API tests: real databases and Groq
 ```
 - Unit tests (`test_analytics`, `test_orchestrator`, `test_rag`, `test_security`,
+  `test_memory`,
   `test_deployment`) replace every database and LLM with fakes.
 - `tests/test_router.py` is marked `integration`: it needs Docker running and a
   valid `.env` (including a real `GROQ_API_KEY`).
