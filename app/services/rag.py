@@ -60,6 +60,14 @@ Context:
 {context}
 """
 
+# Added after the documents when the agent has working memory for the caller.
+MEMORY_SECTION = """
+{memory}
+
+Company facts and policies must come only from the context, never from the \
+user facts or past chats.
+"""
+
 
 class UnsafePathError(ValueError):
     """A requested document path lies outside the allowed data directory."""
@@ -123,24 +131,32 @@ def resolve_ingest_path(file_path: str) -> str:
     return full_path
 
 
-async def init_qdrant_collection() -> None:
-    """Creates the Qdrant collection if it does not exist yet."""
+async def ensure_collection(name: str) -> bool:
+    """Creates a Qdrant collection sized for the app's embedding model.
+
+    Returns:
+        True if it was created, False if it already existed.
+    """
     client = db.get_qdrant_client()
-    collections = await client.get_collections()
-    existing = [collection.name for collection in collections.collections]
-    if COLLECTION_NAME in existing:
-        return
+    if await client.collection_exists(name):
+        return False
     await client.create_collection(
-        collection_name=COLLECTION_NAME,
+        collection_name=name,
         vectors_config=qdrant_models.VectorParams(
             size=llm_clients.EMBEDDING_DIMENSIONS,
             distance=qdrant_models.Distance.COSINE,
         ),
     )
-    _LOGGER.info("Created Qdrant collection %r", COLLECTION_NAME)
+    _LOGGER.info("Created Qdrant collection %r", name)
+    return True
 
 
-def _embed_query(query: str) -> list[float]:
+async def init_qdrant_collection() -> None:
+    """Creates the document collection if it does not exist yet."""
+    await ensure_collection(COLLECTION_NAME)
+
+
+def embed_query(query: str) -> list[float]:
     """Embeds a search query (blocking; call via asyncio.to_thread)."""
     return llm_clients.get_embeddings().embed_query(query)
 
@@ -238,7 +254,7 @@ async def search_knowledge_base(
         Up to `limit` dicts with keys "score", "content" and "source", most
         similar first.
     """
-    query_vector = await asyncio.to_thread(_embed_query, query)
+    query_vector = await asyncio.to_thread(embed_query, query)
     response = await db.get_qdrant_client().query_points(
         collection_name=COLLECTION_NAME, query=query_vector, limit=limit
     )
@@ -255,12 +271,16 @@ async def search_knowledge_base(
     return results
 
 
-def _rag_cache_key(query: str, version: str) -> str:
+def _rag_cache_key(query: str, version: str, memory_text: str = "") -> str:
     """Returns the cache key of a query under a knowledge-base version.
 
-    Keys ignore letter case and surrounding whitespace.
+    Keys ignore letter case and surrounding whitespace. The working memory is
+    part of the key: the cache is shared by all users, so an answer written
+    with one user's memory must never be served to another.
     """
     normalized = query.strip().lower()
+    if memory_text:
+        normalized = f"{normalized}\n{memory_text}"
     digest = hashlib.sha256(normalized.encode()).hexdigest()
     return f"rag_cache:v{version}:{digest}"
 
@@ -276,21 +296,26 @@ async def invalidate_rag_cache() -> None:
         await redis_client.incr(RAG_CACHE_VERSION_KEY)
 
 
-async def _answer_from_documents(query: str) -> str:
+async def _answer_from_documents(query: str, memory_text: str) -> str:
     """Retrieves context for a query and asks the LLM to answer from it."""
     results = await search_knowledge_base(query=query)
     if not results:
         return "No relevant internal policy documents were found."
     context_text = "\n\n---\n\n".join(item["content"] for item in results)
     prompt = prompts.ChatPromptTemplate.from_messages(
-        [("system", SYSTEM_PROMPT), ("human", "{question}")]
+        [
+            ("system", SYSTEM_PROMPT + (MEMORY_SECTION if memory_text else "")),
+            ("human", "{question}"),
+        ]
     )
     chain = prompt | llm_clients.get_llm()
-    response = await chain.ainvoke({"context": context_text, "question": query})
+    response = await chain.ainvoke(
+        {"context": context_text, "question": query, "memory": memory_text}
+    )
     return str(response.content)
 
 
-async def generate_rag_response(query: str) -> str:
+async def generate_rag_response(query: str, memory_text: str = "") -> str:
     """Answers a question from the company's documents.
 
     Answers are cached in Redis for an hour per question (ignoring case and
@@ -300,23 +325,24 @@ async def generate_rag_response(query: str) -> str:
 
     Args:
         query: The user's question.
+        memory_text: The caller's working memory, from `app.services.memory`.
 
     Returns:
         The answer text.
     """
     redis_client = db.get_optional_redis_client()
     if redis_client is None:
-        return await _answer_from_documents(query)
+        return await _answer_from_documents(query, memory_text)
 
     # Read the version once, before retrieval: if an ingest happens while this
     # answer is being generated, it is stored under the old version and never
     # served afterwards.
     version = await redis_client.get(RAG_CACHE_VERSION_KEY) or "0"
-    cache_key = _rag_cache_key(query, version)
+    cache_key = _rag_cache_key(query, version, memory_text)
     cached = await redis_client.get(cache_key)
     if cached:
         return cached
 
-    answer = await _answer_from_documents(query)
+    answer = await _answer_from_documents(query, memory_text)
     await redis_client.set(cache_key, answer, ex=RAG_CACHE_TTL_SECONDS)
     return answer

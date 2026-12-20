@@ -126,6 +126,8 @@ def client(monkeypatch):
         _entry("bob", "user", _BOB_KEY),
     ]
     monkeypatch.setattr(config.get_settings(), "api_keys", ",".join(keys))
+    # Long-term memory has its own tests and needs Qdrant.
+    monkeypatch.setattr(config.get_settings(), "memory_enabled", False)
     # No `with`: the lifespan (real databases) is not started.
     return testclient.TestClient(main.app)
 

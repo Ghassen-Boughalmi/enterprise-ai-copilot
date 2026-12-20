@@ -24,6 +24,7 @@ from app.api import router as api_router
 from app.core import config
 from app.core import db
 from app.core import security
+from app.services import memory
 from app.services import rag
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +55,7 @@ async def lifespan(app_instance: fastapi.FastAPI) -> AsyncIterator[None]:
     security.validate_api_key_config()
     await db.init_pools()
     await rag.init_qdrant_collection()
+    await memory.init_memory_collections()
     await orchestrator.init_agent_app()
     _LOGGER.info("Connected to Postgres, Redis and Qdrant.")
     try:

@@ -6,7 +6,8 @@ Each message flows through four steps:
 
 `contextualize` rewrites follow-ups ("And HR?") into standalone questions,
 `router` classifies the question, and one of the three answer nodes replies.
-Conversation history is stored per thread in Redis.
+Conversation history is stored per thread in Redis. The rag and general nodes
+also get the caller's long-term memory (see `app.services.memory`).
 
 Typical usage example:
 
@@ -26,9 +27,10 @@ from langgraph.checkpoint.redis import aio as redis_checkpoint
 from langgraph.graph import state as langgraph_state
 import pydantic
 
-from app.core import config
+from app.core import config as app_config
 from app.services import analytics
 from app.services import llm_clients
+from app.services import memory
 from app.services import rag
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,7 +92,12 @@ created by OpenAI, Meta or any other AI company.
 figures. If a question needs company information you were not given, ask \
 the user to ask it directly, e.g. "What is the home office budget?" or \
 "How many employees work in HR?".
-- Be concise and professional."""
+- Be concise and professional.
+
+{memory}
+
+Current conversation (only relevant if the message refers to it):
+{history}"""
 
 ROUTER_SYSTEM_PROMPT = """\
 You are an enterprise query classifier.
@@ -100,9 +107,14 @@ budgets, employee handbooks.
 - 'analytics': Questions answered from the company database: employee \
 records (who works where, names, roles, departments, salaries, hire dates, \
 headcounts) and transactions (spending, amounts, categories), plus any \
-numbers, reports or statistics about them.
+numbers, reports or statistics about them. Never for what the user says or \
+asks about themselves ("I", "my"): the database does not know who is asking.
 - 'general': Greetings, chit-chat, questions about the assistant itself, \
-programming questions, general knowledge."""
+programming questions, general knowledge. Also everything the user says or \
+asks about themselves ("I work in...", "which team am I in?", "what do you \
+remember about me?") and about earlier chats ("what did I ask before?"): \
+the assistant answers those from its memory, not from the database or the \
+documents."""
 
 # Short or pronoun-containing questions are checked against the history;
 # long, clearly standalone ones skip the contextualize LLM call to save cost.
@@ -114,6 +126,9 @@ _HISTORY_TURNS_IN_PROMPT = 3
 # Key in the run configuration's "configurable" dict holding the caller's
 # role ("admin" or "user"), set by the API from the authenticated key.
 USER_ROLE_KEY = "user_role"
+# Key in the same dict holding the caller (`memory.Caller`) whose long-term
+# memory to use. Also set by the API from the authenticated key.
+CALLER_KEY = "memory_caller"
 # Turns kept in a conversation's stored state. Only the last
 # _HISTORY_TURNS_IN_PROMPT reach the LLM; keeping a few more gives headroom,
 # while the cap stops long conversations from growing without bound (every
@@ -276,9 +291,28 @@ async def router_node(state: AgentState) -> dict[str, Any]:
     return {"intent": decision.intent}
 
 
-async def rag_node(state: AgentState) -> dict[str, Any]:
+async def _working_memory(
+    skill_name: str, state: AgentState, run_config: runnables.RunnableConfig
+) -> str:
+    """Recalls the caller's long-term memory for the current question.
+
+    The result is only used in the prompt, never put into the graph state:
+    working memory is ephemeral.
+    """
+    configurable = run_config.get("configurable") or {}
+    return await memory.build_working_memory(
+        skill_name, configurable.get(CALLER_KEY), state["standalone_question"]
+    )
+
+
+async def rag_node(
+    state: AgentState, config: runnables.RunnableConfig
+) -> dict[str, Any]:
     """Answers policy and documentation questions from the documents."""
-    answer = await rag.generate_rag_response(state["standalone_question"])
+    answer = await rag.generate_rag_response(
+        state["standalone_question"],
+        await _working_memory("rag", state, config),
+    )
     return _turn(state, answer)
 
 
@@ -308,19 +342,24 @@ async def analytics_node(
     return _turn(state, answer)
 
 
-async def general_node(state: AgentState) -> dict[str, Any]:
+async def general_node(
+    state: AgentState, config: runnables.RunnableConfig
+) -> dict[str, Any]:
     """Answers conversational and general-knowledge messages.
 
     The model gets GENERAL_SYSTEM_PROMPT so it answers as the co-pilot rather
     than with its training identity.
     """
+    memory_text = await _working_memory("general", state, config)
     prompt = prompts.ChatPromptTemplate.from_messages(
         [("system", GENERAL_SYSTEM_PROMPT), ("human", "{question}")]
     )
     chain = prompt | llm_clients.get_llm()
     response = await chain.ainvoke(
         {
-            "project_name": config.get_settings().project_name,
+            "project_name": app_config.get_settings().project_name,
+            "memory": memory_text,
+            "history": _format_history(state.get("history", [])),
             "question": state["standalone_question"],
         }
     )
@@ -359,7 +398,7 @@ async def init_agent_app() -> None:
 
     Must run once at startup, after Redis is reachable.
     """
-    settings = config.get_settings()
+    settings = app_config.get_settings()
     redis_url = f"redis://{settings.redis_host}:{settings.redis_port}"
     # Idle conversations expire after conversation_ttl_days; reading a
     # conversation restarts its clock, so active ones are kept.

@@ -14,6 +14,7 @@ from langchain_core import runnables
 from app.agents import orchestrator
 from app.api import schemas
 from app.core import security
+from app.services import memory
 from app.services import rag
 
 _LOGGER = logging.getLogger(__name__)
@@ -138,11 +139,14 @@ async def generate_rag(
 
 @router.post("/chat", response_model=schemas.ChatResponse)
 async def chat_with_copilot(
-    payload: schemas.ChatRequest, user: security.CurrentUser
+    payload: schemas.ChatRequest,
+    user: security.CurrentUser,
+    background_tasks: fastapi.BackgroundTasks,
 ) -> schemas.ChatResponse:
     """Runs the full agent with memory private to the caller and thread.
 
-    Without a thread_id a new conversation starts under a fresh random ID.
+    Without a thread_id a new conversation starts under a fresh random ID. The
+    chat is saved to long-term memory after the reply has been sent.
 
     Raises:
         fastapi.HTTPException: 503 before the agent is initialized, 500 if
@@ -155,12 +159,16 @@ async def chat_with_copilot(
             detail="Agent not yet initialized. Try again shortly.",
         )
     thread_id = payload.thread_id or uuid.uuid4()
+    caller = memory.Caller(
+        user_id=user.user_id, thread_id=str(thread_id), is_admin=user.is_admin
+    )
     # The role comes from the authenticated key, not from the request body;
     # the agent uses it to decide who may see salaries.
     config: runnables.RunnableConfig = {
         "configurable": {
             "thread_id": memory_thread_key(user, thread_id),
             orchestrator.USER_ROLE_KEY: user.role,
+            orchestrator.CALLER_KEY: caller,
         }
     }
     try:
@@ -170,6 +178,15 @@ async def chat_with_copilot(
     # API boundary: log the failure and return a generic 500.
     except Exception as e:  # pylint: disable=broad-exception-caught
         raise internal_error("Chat") from e
+    # Database answers go stale and can contain salaries: remember only that
+    # the question was asked.
+    from_database = result.get("intent") == "analytics"
+    background_tasks.add_task(
+        memory.remember_turn,
+        caller,
+        payload.message,
+        None if from_database else result["response"],
+    )
     return schemas.ChatResponse(
         query=payload.message,
         response=result["response"],
