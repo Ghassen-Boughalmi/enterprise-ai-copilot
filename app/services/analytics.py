@@ -53,7 +53,7 @@ ADMIN_ONLY_MESSAGE = "Salary information is only available to administrators."
 # Words that suggest a question is about the sensitive data; only used to
 # choose a clearer message for non-admins, never to grant access.
 _SENSITIVE_TOPIC = re.compile(
-    r"\b(salar(y|ies)|pay|paid|compensation|wages?|earn(s|ed|ing|ings)?|"
+    r"\b(salar(y|ies)|pays?|paid|compensation|wages?|earn(s|ed|ing|ings)?|"
     r"income)\b",
     re.IGNORECASE,
 )
@@ -61,6 +61,11 @@ _SENSITIVE_TOPIC = re.compile(
 _RESTRICTED_SCHEMA_NOTE = (
     "\nNote: some columns are hidden at this access level. Always name the "
     "columns you need explicitly; never use SELECT *.\n"
+    "Employee pay (salary, earnings, compensation, who is paid most or least) "
+    "is not available. The transactions table holds company expenses, never "
+    "pay: do not use it to answer questions about what employees are paid or "
+    "earn; output NO_QUERY for those. Questions about spending or expenses "
+    "are fine.\n"
 )
 
 

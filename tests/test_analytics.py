@@ -296,10 +296,18 @@ def test_admin_schema_is_unchanged():
 
 def test_restricted_schema_hides_salaries_only():
     restricted = analytics.RESTRICTED_SCHEMA_DESCRIPTION
-    assert "salary" not in restricted
+    assert "  - salary (" not in restricted
     for column in ("name", "role", "department", "hired_date", "amount"):
         assert f"  - {column} (" in restricted
     assert "never use SELECT *" in restricted
+
+
+def test_restricted_schema_says_expenses_are_not_pay():
+    # With salaries hidden, "Who is the highest paid employee?" used to be
+    # answered from the transactions table, presenting an expense as pay.
+    restricted = analytics.RESTRICTED_SCHEMA_DESCRIPTION
+    assert "company expenses, never pay" in restricted
+    assert "company expenses" not in analytics.SCHEMA_DESCRIPTION
 
 
 class _Recorder:
@@ -372,6 +380,7 @@ async def test_database_refusal_becomes_admin_only_message(recorder):
     [
         ("What is Alice's salary?", False, True),
         ("How much is Bob paid?", False, True),
+        ("Which department pays the most?", False, True),
         ("What is the weather?", False, False),
         ("What is Alice's salary?", True, False),  # Admins get the usual text.
     ],
